@@ -60,7 +60,10 @@ if ($LASTEXITCODE -ge 8) { throw ('copying failed: robocopy ' + $LASTEXITCODE) }
 Remove-Item -Recurse -Force $staging
 Write-Output ('installed in ' + $Destination)
 
-# 4. A Start menu shortcut (the Dock and the app grid find it there too).
+# 4. Hybrid GPU power-saving preference (so DDA binds to the display-driving iGPU and glass stays visible in screenshots).
+Set-FrostbarGpuPreference $exe
+
+# 5. A Start menu shortcut (the Dock and the app grid find it there too).
 if (-not $NoShortcut) {
   $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Frostbar.lnk'
   $shell = New-Object -ComObject WScript.Shell

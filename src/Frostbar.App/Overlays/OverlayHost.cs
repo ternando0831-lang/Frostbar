@@ -50,7 +50,7 @@ public sealed class OverlayHost : IDisposable
     readonly DispatcherTimer _timer;
     readonly FrameClock _clock;
     readonly List<Glide> _glides = new();
-    HudWindow? _hudWindow;
+    HudWindow? _hudWindow, _fadingHud;
     bool _disposed;
 
     sealed record Glide(Window Window, double FromX, double FromY, double ToX, double ToY, long Start, double Ms);
@@ -141,7 +141,7 @@ public sealed class OverlayHost : IDisposable
         // One taken away under the pointer hears no MouseLeave: the countdown must not stay stopped for it.
         if (_queue.Paused && !_banners.Values.Any(b => b.PointerOver)) _queue.Resume(Now);
         var (top, _, right) = _frame();
-        double y = top + Inset, x = right - Inset - BannerWindow.BannerWidth;
+        double y = top + Inset + (_hudWindow != null ? HudWindow.PillHeight + Inset : 0), x = right - Inset - BannerWindow.BannerWidth;
         foreach (var n in wanted)
         {
             if (!_banners.TryGetValue(n.Id, out var w))
@@ -230,6 +230,7 @@ public sealed class OverlayHost : IDisposable
         _hud.Show(kind, level, muted, Now);
         if (_hudWindow == null)
         {
+            DropFadingHud(); // stop any previous HUD still fading out so two never overlap
             // Called again while its window is made: that window shows the model as it is now, once made. Each call made
             // a window of its own, and the one made inside the other was let go of as the other was set: up for good with
             // what it showed then (2026-10-28, the user's "誤表記の状態で引っ込まない": read from the running shell, no
@@ -252,6 +253,7 @@ public sealed class OverlayHost : IDisposable
             PlaceHud(w);
             w.FadeIn(); // before it shows (Fades.FadeIn)
             w.Show();
+            if (_banners.Count > 0) Sync();
         }
         else
         {
@@ -286,6 +288,7 @@ public sealed class OverlayHost : IDisposable
 
     void PlaceHud(HudWindow w)
     {
+        Fades.StopGliding(w);
         var (top, left, right) = _frame();
         string? key = HudLayout.ItemOf(_hud.Kind);
         Rect? item = key != null ? _barItem(key) : null;
@@ -305,7 +308,23 @@ public sealed class OverlayHost : IDisposable
         var w = _hudWindow;
         _hudWindow = null;
         LightHudItem(null);
-        w?.CloseFading(); // the content and its plate together (at once when animations are off)
+        if (w != null)
+        {
+            DropFadingHud();
+            _fadingHud = w;
+            w.Closed += (_, _) => { if (ReferenceEquals(_fadingHud, w)) _fadingHud = null; };
+            w.CloseFading(); // the content and its plate together (at once when animations are off)
+        }
+        if (_banners.Count > 0) Sync();
+    }
+
+    void DropFadingHud()
+    {
+        if (_fadingHud is not { } old) return;
+        _fadingHud = null;
+        Fades.StopGliding(old);
+        Fades.Reset(old, null);
+        old.Close();
     }
 
     // ---- time ---------------------------------------------------------------------------------------------------
@@ -416,5 +435,6 @@ public sealed class OverlayHost : IDisposable
         _banners.Clear();
         _hudWindow?.Close();
         _hudWindow = null;
+        DropFadingHud();
     }
 }

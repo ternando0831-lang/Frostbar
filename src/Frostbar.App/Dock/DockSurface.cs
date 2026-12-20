@@ -96,11 +96,23 @@ public sealed class DockSurface : FrameworkElement
     const double DragThreshold = 4, RemoveDistance = 24;
     int _dragFrom = -1;
     Point _pressPoint;
-    bool _dragging, _removing, _externalDrag, _dropPinnable, _dropFolders, _keepFolders;
+    volatile bool _dragging, _externalDrag;
+    bool _removing, _dropPinnable, _dropFolders, _keepFolders;
     /// <summary>The external drag is an app carried from the app grid (only a gap, never onto an icon).</summary>
     bool _appDrag;
     /// <summary>The kept item of the app carried from the app grid: it leaves its slot while the app is over the Dock (-1: none).</summary>
     int _carriedItem = -1;
+
+    /// <summary>Whether an internal item drag or an external file/app drag is under way (safe to read off the UI thread).</summary>
+    public bool Dragging => _dragging || _externalDrag;
+    /// <summary>Raised on the UI thread when <see cref="Dragging"/> changes.</summary>
+    public event Action<bool>? DraggingChanged;
+
+    void NotifyDragging(bool was)
+    {
+        bool now = Dragging;
+        if (now != was) DraggingChanged?.Invoke(now);
+    }
 
     /// <summary>The item out of the row: the one dragged along it, or the kept one of an app carried in from the app grid.</summary>
     int Skipped => _dragging ? _dragFrom : _appDrag ? _carriedItem : -1;
@@ -232,6 +244,7 @@ public sealed class DockSurface : FrameworkElement
             if (_dragFrom < 0 && _dragging) EndDrag();
         }
         _pressed = IndexOf(pressedKey);
+        if (_pressed < 0) _pressKey = null;
         _carriedItem = IndexOf(carriedKey);
         foreach (var key in _bounces.Keys.Where(k => items.All(i => i.Key != k)).ToList()) _bounces.Remove(key);
         Scene?.SetItems(items, icon);
@@ -263,7 +276,7 @@ public sealed class DockSurface : FrameworkElement
 
     DockScene.Mark? MarkAt(int i) => _marks != null && i >= 0 && i < _items.Count && _marks.TryGetValue(_items[i].Key, out var m) ? m : null;
 
-    void Look() => Scene?.SetLook(_text, _scale, BaseSize, Magnify ? Math.Max(MaxSize, BaseSize) : BaseSize);
+    void Look() => Scene?.SetLook(_text, _scale, BaseSize, Magnify ? Math.Max(MaxSize, BaseSize) : BaseSize, Edge);
 
     /// <summary>The sizes, magnification or indicators changed (settings): new pictures, new layout.</summary>
     public void Restyle()
@@ -374,7 +387,8 @@ public sealed class DockSurface : FrameworkElement
         double t = Math.Min(1, (Now - f.Start) / FlySeconds), k = Motion.Out(t);
         var slot = SlotRect(i);
         if (slot.IsEmpty) { EndFly(); return; }
-        double toX = (w.Left + slot.X + slot.Width / 2) * _scale, toY = (w.Top + slot.Y + slot.Height / 2) * _scale, toSize = slot.Width * _scale;
+        double toX = (w.Left + slot.X + slot.Width / 2) * _scale, toY = (w.Top + slot.Y + slot.Height / 2) * _scale;
+        double toSize = (_items[i].Kind == DockItemKind.Separator ? (Edge == DockEdge.Bottom ? slot.Height : slot.Width) : slot.Width) * _scale;
         float size = (float)Math.Round(f.Size + (toSize - f.Size) * k);
         _dragImage.Show(Scene.PictureFor(i, size), size, f.X + (toX - f.X) * k, f.Y + (toY - f.Y) * k, 1f);
         if (t >= 1) EndFly();
@@ -395,9 +409,9 @@ public sealed class DockSurface : FrameworkElement
 
     const double GrowSeconds = Motion.DockGrow / 1000;
     readonly Dictionary<string, double> _appearing = new(); // item key → when it appeared
-    // Before which item, since when, from what share, and the item that went (its picture shrinks with its room; null:
-    // only room, as an app carried in from the app grid leaves behind).
-    readonly List<(int before, SlotKind kind, double start, double from, string? key)> _closing = new();
+    // Before which item (by key; null: at the end), since when, from what share, and the item that went (its picture
+    // shrinks with its room; null: only room, as an app carried in from the app grid leaves behind).
+    readonly List<(string? beforeKey, SlotKind kind, double start, double from, string? key)> _closing = new();
     /// <summary>The rooms closing up in the present layout, by slot, with their items' keys (for their pictures).</summary>
     readonly List<(string key, int slot)> _leavingSlots = new();
     /// <summary>The item being dragged off the Dock: once it goes, its room is closed already (no room opens to close again).</summary>
@@ -422,16 +436,29 @@ public sealed class DockSurface : FrameworkElement
             if (!oldKeys.Contains(it.Key)) { _appearing[it.Key] = now; any = true; }
         // One that comes back while its room still closes: the closing room goes (it grows in afresh).
         _closing.RemoveAll(c => c.key != null && newKeys.ContainsKey(c.key));
+        // If a closing room's anchor item also left, move its anchor to the next item that stayed (or the end).
+        for (int ci = 0; ci < _closing.Count; ci++)
+        {
+            var c = _closing[ci];
+            if (c.beforeKey == null || newKeys.ContainsKey(c.beforeKey)) continue;
+            string? nextKey = null;
+            int wasAt = -1;
+            for (int k = 0; k < oldItems.Count; k++) if (oldItems[k].Key == c.beforeKey) { wasAt = k; break; }
+            if (wasAt >= 0)
+                for (int k = wasAt + 1; k < oldItems.Count; k++)
+                    if (newKeys.ContainsKey(oldItems[k].Key)) { nextKey = oldItems[k].Key; break; }
+            _closing[ci] = (nextKey, c.kind, c.start, c.from, c.key);
+        }
         for (int j = 0; j < oldItems.Count; j++)
         {
             if (newKeys.ContainsKey(oldItems[j].Key)) continue;
             // Dragged off the Dock: out of the row already (its slot was skipped while it was dragged).
             if (oldItems[j].Key == _draggedOff) continue;
             // Its room closes up before the next item that stayed (or at the end), its picture shrinking with it.
-            int before = _items.Count;
+            string? beforeKey = null;
             for (int k = j + 1; k < oldItems.Count; k++)
-                if (newKeys.TryGetValue(oldItems[k].Key, out var at)) { before = at; break; }
-            _closing.Add((before, oldKinds[j], now, 1, oldItems[j].Key));
+                if (newKeys.ContainsKey(oldItems[k].Key)) { beforeKey = oldItems[k].Key; break; }
+            _closing.Add((beforeKey, oldKinds[j], now, 1, oldItems[j].Key));
             Scene?.Keep(j, oldItems[j].Key); // the scene still has the old items
             any = true;
         }
@@ -490,22 +517,30 @@ public sealed class DockSurface : FrameworkElement
             if (kept == _oldGap && _oldGap != gap) Add(room, _oldGapFrom * (1 - Grow(_oldGapStart, now)), -1);
             if (kept == gap) Add(room, _gapStart >= 0 ? Grow(_gapStart, now) : 1, -1);
         }
-        void Closing((int before, SlotKind kind, double start, double from, string? key) c)
+        void Closing((string? beforeKey, SlotKind kind, double start, double from, string? key) c)
         {
             if (c.key != null) _leavingSlots.Add((c.key, kinds.Count));
             Add(c.kind, c.from * (1 - Grow(c.start, now)), -1);
         }
+        var placedClosing = _closing.Count > 0 ? new bool[_closing.Count] : null;
         int kept = 0;
         for (int i = 0; i < _items.Count; i++)
         {
-            foreach (var c in _closing) if (c.before == i) Closing(c);
+            if (placedClosing != null)
+            {
+                string itemKey = _items[i].Key;
+                for (int ci = 0; ci < _closing.Count; ci++)
+                    if (!placedClosing[ci] && _closing[ci].beforeKey == itemKey) { Closing(_closing[ci]); placedClosing[ci] = true; }
+            }
             if (i == skip) { slotOf[i] = -1; continue; }
             Gaps(kept);
             slotOf[i] = kinds.Count;
             Add(_kinds[i], _appearing.TryGetValue(_items[i].Key, out var since) ? Grow(since, now) : 1, i);
             kept++;
         }
-        foreach (var c in _closing) if (c.before >= _items.Count) Closing(c);
+        if (placedClosing != null)
+            for (int ci = 0; ci < _closing.Count; ci++)
+                if (!placedClosing[ci]) Closing(_closing[ci]);
         Gaps(kept);
         _itemOfSlot = itemOf.ToArray();
         weights = w;
@@ -621,6 +656,7 @@ public sealed class DockSurface : FrameworkElement
     /// <param name="keepImage">The dragged picture stays where it is (it flies into its slot next).</param>
     void EndDrag(bool keepImage = false)
     {
+        bool was = Dragging;
         _dragging = false;
         _removing = false;
         _gapAt = -1;
@@ -629,6 +665,7 @@ public sealed class DockSurface : FrameworkElement
         _dragFrom = -1;
         if (!keepImage) _dragImage?.Hide();
         if (IsMouseCaptured) ReleaseMouseCapture();
+        NotifyDragging(was);
         Relayout();
     }
 
@@ -778,7 +815,7 @@ public sealed class DockSurface : FrameworkElement
         if (b.LandFrom is double from) return DockMotion.Land(from, now - b.LandStart!.Value, LandSeconds);
         double t = now - b.Start;
         if (b.Hops > 0 && t >= b.Hops * HopSeconds) return 0;
-        return DockMotion.Hop(t, HopSeconds, BounceHeight);
+        return DockMotion.Hop(t, HopSeconds, Math.Clamp(BaseSize * 0.42, 16, 28));
     }
 
     bool BounceDone(Bounce b, double now) =>
@@ -809,6 +846,9 @@ public sealed class DockSurface : FrameworkElement
     /// <summary>Stops the frame clock's thread (the window is closing).</summary>
     public void Close()
     {
+        bool was = Dragging;
+        _dragging = _externalDrag = false;
+        NotifyDragging(was);
         _ticks?.Dispose();
         _dragImage?.Dispose();
         _dragImage = null;
@@ -826,7 +866,7 @@ public sealed class DockSurface : FrameworkElement
         _layoutDue = false;
         if (_strength != _strengthTarget)
         {
-            _strength = DockMotion.Approach(_strength, _strengthTarget, dt, _strengthTarget > _strength ? MagnifySeconds : UnmagnifySeconds);
+            _strength = DockMotion.Approach(_strength, _strengthTarget, dt, _strengthTarget > _strength ? MagnifySeconds : UnmagnifySeconds, snap: 0.002);
             if (_strength == 0 && _strengthTarget == 0) _pointer = null;
             moving = true;
         }
@@ -878,10 +918,12 @@ public sealed class DockSurface : FrameworkElement
         if (_dragFrom >= 0 && !_dragging && e.LeftButton == MouseButtonState.Pressed
             && (Math.Abs(p.X - _pressPoint.X) > DragThreshold || Math.Abs(p.Y - _pressPoint.Y) > DragThreshold))
         {
+            bool was = Dragging;
             _dragging = true;
             _dragGapOpened = false;
             _pressed = -1;
             PressEnd();
+            NotifyDragging(was);
             Log.Debug($"dock: dragging item {_dragFrom}");
         }
         // While dragging, FindGap decides (away from the Dock it shrinks back).
@@ -1042,7 +1084,9 @@ public sealed class DockSurface : FrameworkElement
         e.Handled = true;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] { Length: > 0 } files) { e.Effects = DragDropEffects.None; return; }
         var p = e.GetPosition(this);
+        bool was = Dragging;
         _externalDrag = true;
+        NotifyDragging(was);
         _mouse = p;
         _pointer = Along(p);
         _strengthTarget = 1;
@@ -1059,15 +1103,17 @@ public sealed class DockSurface : FrameworkElement
     /// <param name="closeGap">The gap closes up (false: an item takes its place at once).</param>
     void EndDragFiles(bool closeGap = true)
     {
+        bool was = Dragging;
         _externalDrag = false;
         _dropOnto = -1;
         _keepFolders = false;
-        int was = _gapAt;
+        int wasGap = _gapAt;
         _gapAt = -1;
-        if (closeGap) GapMoved(was); // a gap left open by a drag that went away closes up
+        if (closeGap) GapMoved(wasGap); // a gap left open by a drag that went away closes up
         else { _gapStart = -1; _oldGap = -1; }
         _mouse = null;
         _strengthTarget = 0;
+        NotifyDragging(was);
         if (Animations) Animate(); else { _strength = 0; _pointer = null; }
         Relayout();
     }
@@ -1094,11 +1140,14 @@ public sealed class DockSurface : FrameworkElement
         if (!Animations) _strength = 1;
         if (!_appDrag)
         {
+            bool was = Dragging;
             _appDrag = true;
             _externalDrag = true;
             _carriedItem = keptKey == null ? -1 : _items.Select((x, i) => (x, i)).FirstOrDefault(q => q.x.Key == keptKey, (null!, -1)).Item2;
             // Its room closes up (it left the row), as one of an app that quits.
-            if (_carriedItem >= 0 && Animations) _closing.Add((_carriedItem + 1, _kinds[_carriedItem], Now, 1, null));
+            if (_carriedItem >= 0 && Animations)
+                _closing.Add((_carriedItem + 1 < _items.Count ? _items[_carriedItem + 1].Key : null, _kinds[_carriedItem], Now, 1, null));
+            NotifyDragging(was);
             Relayout(); // the zone is now the magnified row's
         }
         else if (Animations) _layoutDue = true; // once per frame, as the Dock's own pointer moves
@@ -1189,6 +1238,21 @@ public sealed class DockSurface : FrameworkElement
         int slot = _slotOf == null ? i : i >= 0 && i < _slotOf.Length ? _slotOf[i] : -1;
         if (slot < 0 || slot >= _layout.Slots.Count) return Rect.Empty;
         var s = _layout.Slots[slot];
+        double size = s.Kind == SlotKind.Separator ? BaseSize : s.Size;
+        return ToRect(Row.Box(s.Left, IconNear, s.Size, size));
+    }
+
+    /// <summary>
+    /// Full-size rectangle of item <paramref name="i"/>'s slot in DIPs inside the window (ignoring any grow-in animation
+    /// in <see cref="_appearing"/>): used by the genie so the funnel target stays full width while a new slot opens.
+    /// </summary>
+    public Rect SlotRectFull(int i)
+    {
+        if (i < 0 || i >= _items.Count || i == Skipped) return Rect.Empty;
+        if (!_appearing.ContainsKey(_items[i].Key)) return SlotRect(i);
+        var l = DockGeometry.Compute(_kinds, Row.Length, BaseSize, Magnify ? MaxSize : BaseSize, _pointer, _strength, _scale, spacing: Spacing);
+        if (i >= l.Slots.Count) return Rect.Empty;
+        var s = l.Slots[i];
         double size = s.Kind == SlotKind.Separator ? BaseSize : s.Size;
         return ToRect(Row.Box(s.Left, IconNear, s.Size, size));
     }

@@ -75,12 +75,19 @@ public sealed unsafe class SurfaceFactory : IDisposable
     RegisteredWaitHandle? _removedWait;
     uint _removedCookie;
     bool _watching, _simulatedLoss, _failNextUpload;
+    volatile bool _disposed;
     int _checkQueued;
 
     public Compositor Compositor { get; } = Composition.Compositor;
 
+    /// <summary>True once this factory has been disposed (e.g. its monitor was disconnected).</summary>
+    public bool IsDisposed => _disposed;
+
     /// <summary>The GPU device was lost and replaced: every surface has to be filled again.</summary>
     public event Action? DeviceReplaced;
+
+    /// <summary>This factory is being disposed (static caches keyed by factory must drop its brushes).</summary>
+    public event Action? Disposed;
 
     /// <summary>The devices made so far: 1 at first, one more after each loss. Pictures made before the last one are gone.</summary>
     public int Generation { get; private set; }
@@ -97,6 +104,72 @@ public sealed unsafe class SurfaceFactory : IDisposable
     }
 
     static readonly Dictionary<string, SurfaceFactory> _shared = new(StringComparer.OrdinalIgnoreCase);
+    static readonly object _precreateGate = new();
+    static (string Display, Task<(IntPtr Device, IntPtr Context, bool Software)> Work)? _precreated;
+
+    /// <summary>
+    /// Start-up helper (UI thread): creates the hardware D3D11 device + context for <paramref name="monitor"/> off the
+    /// UI thread so the initial <see cref="Shared"/> call can adopt it directly.
+    /// </summary>
+    public static void PrecreateHardwareDevice(Shell.MonitorInfo monitor)
+    {
+        if (_shared.ContainsKey(monitor.Device)) return;
+        lock (_precreateGate)
+        {
+            if (_precreated != null) return;
+            _precreated = (monitor.Device, Task.Run(() => MakeHardwareDevice(monitor)));
+        }
+    }
+
+    /// <summary>Releases any precreated D3D11 device that was never adopted (e.g. start-up aborted or display changed).</summary>
+    public static void ReleasePrecreated()
+    {
+        Task<(IntPtr Device, IntPtr Context, bool Software)>? work;
+        lock (_precreateGate)
+        {
+            work = _precreated?.Work;
+            _precreated = null;
+        }
+        if (work == null) return;
+        work.ContinueWith(t =>
+        {
+            if (!t.IsCompletedSuccessfully) { _ = t.Exception; return; }
+            var (dev, ctx, _) = t.Result;
+            if (ctx != IntPtr.Zero) Marshal.Release(ctx);
+            if (dev != IntPtr.Zero) Marshal.Release(dev);
+        }, TaskScheduler.Default);
+    }
+
+    static bool TryTakePrecreated(string display, out IntPtr device, out IntPtr context, out bool software)
+    {
+        device = IntPtr.Zero; context = IntPtr.Zero; software = false;
+        Task<(IntPtr Device, IntPtr Context, bool Software)>? work = null;
+        bool mismatch = false;
+        lock (_precreateGate)
+        {
+            if (_precreated is { } p)
+            {
+                if (string.Equals(p.Display, display, StringComparison.OrdinalIgnoreCase))
+                {
+                    work = p.Work;
+                    _precreated = null;
+                }
+                else mismatch = true;
+            }
+        }
+        if (mismatch) { ReleasePrecreated(); return false; }
+        if (work == null) return false;
+        try
+        {
+            (device, context, software) = work.GetAwaiter().GetResult();
+            return device != IntPtr.Zero && context != IntPtr.Zero;
+        }
+        catch (Exception ex)
+        {
+            Log.Warn("composition: precreated D3D11 device failed; creating on UI thread", ex);
+            return false;
+        }
+    }
 
     /// <summary>
     /// The factory for a monitor's display, shared by everything shown there (the Dock, the app grid) for as long as
@@ -113,6 +186,18 @@ public sealed unsafe class SurfaceFactory : IDisposable
     public static void CheckAll()
     {
         foreach (var f in _shared.Values.ToList()) f.CheckDevice();
+    }
+
+    /// <summary>
+    /// Disposes shared factories for displays no longer among <paramref name="activeDevices"/> (after a monitor is
+    /// unplugged). Does nothing when <paramref name="activeDevices"/> is empty. UI thread.
+    /// </summary>
+    public static void DropUnused(IEnumerable<string> activeDevices)
+    {
+        var active = new HashSet<string>(activeDevices.Where(d => !string.IsNullOrEmpty(d)), StringComparer.OrdinalIgnoreCase);
+        if (active.Count == 0) return;
+        foreach (var key in _shared.Keys.Where(k => !active.Contains(k)).ToList())
+            if (_shared.Remove(key, out var f)) f.Dispose();
     }
 
     void CreateDevice(bool software)
@@ -145,11 +230,24 @@ public sealed unsafe class SurfaceFactory : IDisposable
 
     void CreateHardwareDevice()
     {
+        // Only adopt a start-up precreated device on the initial creation (never during GPU-loss recovery).
+        if (Generation == 1 && TryTakePrecreated(_monitor.Device, out _device, out _context, out bool soft))
+        {
+            Software = soft;
+            return;
+        }
+        (_device, _context, bool sw) = MakeHardwareDevice(_monitor);
+        if (sw) Software = true;
+    }
+
+    static (IntPtr Device, IntPtr Context, bool Software) MakeHardwareDevice(Shell.MonitorInfo monitor)
+    {
         // On the GPU that drives the monitor, where DWM composes it. With hybrid graphics, DXGI lists the screen's output
         // under the GPU the app prefers (this laptop: under the RTX 4050, though the Intel UHD drives the screen), and a
         // device on the discrete GPU kept its driver busy while idle (a thread at 0.15% of a core, 2026-10-12) and keeps
         // that GPU powered. The display device's PCI ids name the right one.
-        IntPtr adapter = AdapterFor(_monitor);
+        IntPtr adapter = AdapterFor(monitor);
+        IntPtr device, context;
         int hr;
         try
         {
@@ -162,16 +260,17 @@ public sealed unsafe class SurfaceFactory : IDisposable
             }
             else Log.Info("composition: no adapter found for the monitor; D3D11 device on the default adapter");
             hr = adapter != IntPtr.Zero
-                ? D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out _device, out _, out _context)
-                : D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out _device, out _, out _context);
+                ? D3D11CreateDevice(adapter, D3D_DRIVER_TYPE_UNKNOWN, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out device, out _, out context)
+                : D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_HARDWARE, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out device, out _, out context);
         }
         finally { if (adapter != IntPtr.Zero) Marshal.Release(adapter); }
         if (hr < 0)
         {
             Log.Warn($"composition: no hardware D3D11 device (0x{hr:X8}), using WARP");
-            Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out _device, out _, out _context));
-            Software = true;
+            Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, D3D_DRIVER_TYPE_WARP, IntPtr.Zero, D3D11_CREATE_DEVICE_BGRA_SUPPORT, IntPtr.Zero, 0, D3D11_SDK_VERSION, out device, out _, out context));
+            return (device, context, true);
         }
+        return (device, context, false);
     }
 
     /// <summary>
@@ -398,6 +497,136 @@ public sealed unsafe class SurfaceFactory : IDisposable
         return surface;
     }
 
+    /// <summary>Creates an opaque BGRA8 drawing surface (alpha ignored, safe for screen captures and GDI BitBlt). UI thread.</summary>
+    internal CompositionDrawingSurface? TryCreateOpaqueSurface(int w, int h)
+    {
+        if (_disposed || _graphics == null || w <= 0 || h <= 0) return null;
+        try { return _graphics.CreateDrawingSurface(new Windows.Foundation.Size(w, h), DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Ignore); }
+        catch (Exception ex) when (Lost(ex))
+        {
+            Log.Warn($"composition: opaque surface could not be created (0x{ex.HResult:X8}): checking GPU device");
+            RequestCheck();
+            return null;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or ObjectDisposedException)
+        {
+            Log.Debug($"composition: opaque surface failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>Uploads raw top-down BGRA pixels (e.g. from a GDI DIBSection) into a new opaque drawing surface. UI thread.</summary>
+    internal CompositionDrawingSurface? TryOpaqueSurfaceFromBgra(IntPtr pixels, int w, int h, int stride)
+    {
+        if (pixels == IntPtr.Zero || stride < w * 4) return null;
+        var surface = TryCreateOpaqueSurface(w, h);
+        if (surface == null) return null;
+        try
+        {
+            if (_failNextUpload)
+            {
+                _failNextUpload = false;
+                throw new COMException("simulated lost device (diagnostics)", unchecked((int)0x887A0005));
+            }
+            IntPtr unk = ((IWinRTObject)surface).NativeObject.ThisPtr;
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unk, in IID_ICompositionDrawingSurfaceInterop, out IntPtr interop));
+            try
+            {
+                var vtbl = *(IntPtr**)interop;
+                var begin = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, POINT*, int>)vtbl[3];
+                var end = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[4];
+                IntPtr texture;
+                POINT offset;
+                Guid iid = IID_ID3D11Texture2D;
+                Marshal.ThrowExceptionForHR(begin(interop, IntPtr.Zero, &iid, &texture, &offset));
+                try
+                {
+                    var box = new D3D11_BOX { left = (uint)offset.x, top = (uint)offset.y, front = 0, right = (uint)(offset.x + w), bottom = (uint)(offset.y + h), back = 1 };
+                    lock (Gpu)
+                    {
+                        if (_context == IntPtr.Zero) throw new COMException("device released", unchecked((int)0x887A0005));
+                        var update = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, D3D11_BOX*, void*, uint, uint, void>)(*(IntPtr**)_context)[48];
+                        update(_context, texture, 0, &box, (void*)pixels, (uint)stride, 0);
+                    }
+                }
+                finally
+                {
+                    Marshal.Release(texture);
+                    Marshal.ThrowExceptionForHR(end(interop));
+                }
+            }
+            finally { Marshal.Release(interop); }
+            return surface;
+        }
+        catch (Exception ex) when (Lost(ex))
+        {
+            surface.Dispose();
+            Log.Warn($"composition: screen upload failed (0x{ex.HResult:X8}): checking GPU device");
+            RequestCheck();
+            return null;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or ObjectDisposedException)
+        {
+            surface.Dispose();
+            Log.Debug($"composition: screen upload failed: {ex.Message}");
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// GPU-to-GPU copy of a region from a D3D11 texture on this device into <paramref name="surface"/>.
+    /// Caller must hold <see cref="Gpu"/> on the UI thread.
+    /// </summary>
+    internal bool CopyTextureRegionLocked(CompositionDrawingSurface surface, IntPtr srcTexture, int srcX, int srcY, int w, int h)
+    {
+        if (_disposed || _context == IntPtr.Zero || srcTexture == IntPtr.Zero || w <= 0 || h <= 0) return false;
+        try
+        {
+            if (_failNextUpload)
+            {
+                _failNextUpload = false;
+                throw new COMException("simulated lost device (diagnostics)", unchecked((int)0x887A0005));
+            }
+            IntPtr unk = ((IWinRTObject)surface).NativeObject.ThisPtr;
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(unk, in IID_ICompositionDrawingSurfaceInterop, out IntPtr interop));
+            try
+            {
+                var vtbl = *(IntPtr**)interop;
+                var begin = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, Guid*, IntPtr*, POINT*, int>)vtbl[3];
+                var end = (delegate* unmanaged[Stdcall]<IntPtr, int>)vtbl[4];
+                IntPtr dstTexture;
+                POINT offset;
+                Guid iid = IID_ID3D11Texture2D;
+                Marshal.ThrowExceptionForHR(begin(interop, IntPtr.Zero, &iid, &dstTexture, &offset));
+                try
+                {
+                    var box = new D3D11_BOX { left = (uint)srcX, top = (uint)srcY, front = 0, right = (uint)(srcX + w), bottom = (uint)(srcY + h), back = 1 };
+                    // ID3D11DeviceContext::CopySubresourceRegion: slot 46
+                    var copy = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3D11_BOX*, void>)(*(IntPtr**)_context)[46];
+                    copy(_context, dstTexture, 0, (uint)offset.x, (uint)offset.y, 0, srcTexture, 0, &box);
+                }
+                finally
+                {
+                    Marshal.Release(dstTexture);
+                    Marshal.ThrowExceptionForHR(end(interop));
+                }
+            }
+            finally { Marshal.Release(interop); }
+            return true;
+        }
+        catch (Exception ex) when (Lost(ex))
+        {
+            Log.Warn($"composition: screen GPU copy failed (0x{ex.HResult:X8}): checking GPU device");
+            RequestCheck();
+            return false;
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or ObjectDisposedException)
+        {
+            Log.Debug($"composition: screen GPU copy failed: {ex.Message}");
+            return false;
+        }
+    }
+
     /// <summary>A failed upload because the device is lost (its HRESULT, or the device says so), not a bad picture.</summary>
     bool Lost(Exception ex) => DeviceRecovery.IsLost(ex.HResult) || _simulatedLoss || RemovedReason() != 0;
 
@@ -437,9 +666,12 @@ public sealed unsafe class SurfaceFactory : IDisposable
             {
                 var box = new D3D11_BOX { left = (uint)offset.x, top = (uint)offset.y, front = 0, right = (uint)(offset.x + w), bottom = (uint)(offset.y + h), back = 1 };
                 // ID3D11DeviceContext::UpdateSubresource: slot 48
-                var update = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, D3D11_BOX*, void*, uint, uint, void>)(*(IntPtr**)_context)[48];
                 lock (Gpu)
+                {
+                    if (_context == IntPtr.Zero) throw new COMException("device released", unchecked((int)0x887A0005));
+                    var update = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, D3D11_BOX*, void*, uint, uint, void>)(*(IntPtr**)_context)[48];
                     fixed (byte* p = px) update(_context, texture, 0, &box, p, (uint)(w * 4), 0);
+                }
             }
             finally
             {
@@ -452,14 +684,28 @@ public sealed unsafe class SurfaceFactory : IDisposable
 
     void ReleaseDevice()
     {
-        _graphics?.Dispose();
-        _graphics = null;
-        if (_context != IntPtr.Zero) { Marshal.Release(_context); _context = IntPtr.Zero; }
-        if (_device != IntPtr.Zero) { Marshal.Release(_device); _device = IntPtr.Zero; }
+        CompositionGraphicsDevice? graphics;
+        IntPtr context, device;
+        lock (Gpu)
+        {
+            Generation++;
+            graphics = _graphics;
+            context = _context;
+            device = _device;
+            _graphics = null;
+            _context = IntPtr.Zero;
+            _device = IntPtr.Zero;
+        }
+        graphics?.Dispose();
+        if (context != IntPtr.Zero) Marshal.Release(context);
+        if (device != IntPtr.Zero) Marshal.Release(device);
     }
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
+        Disposed?.Invoke();
         UnwatchRemoval();
         ReleaseDevice();
     }

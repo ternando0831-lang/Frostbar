@@ -25,11 +25,15 @@ public sealed class BluetoothService : IDisposable
     // disconnected about 3 s after (as Windows reports it). A device that will not take the PC never connects.
     static readonly TimeSpan ConnectWait = TimeSpan.FromSeconds(20), DisconnectWait = TimeSpan.FromSeconds(10);
 
+    const int PublishDebounceMs = 100;
+
     readonly Dispatcher _ui;
+    readonly object _gate = new();
     readonly Dictionary<string, BluetoothItem> _items = new(StringComparer.OrdinalIgnoreCase); // guarded by itself
     readonly List<DeviceWatcher> _watchers = new();
+    System.Threading.Timer? _publishTimer;
     int _made, _shown; // the order lists were made in (under _items) and the last one shown (UI thread)
-    bool _disposed;
+    volatile bool _disposed;
     // UI thread: the devices being connected (true) or disconnected (false), and who waits for which state.
     readonly Dictionary<Guid, bool> _busy = new();
     readonly List<(Guid Container, bool Connected, TaskCompletionSource Reached)> _waiters = new();
@@ -43,15 +47,21 @@ public sealed class BluetoothService : IDisposable
     public BluetoothService(Dispatcher ui)
     {
         _ui = ui;
+        _publishTimer = new System.Threading.Timer(_ => PublishNow());
         string[] props = [IsConnectedKey, ContainerKey];
         foreach (var selector in new[] { BluetoothDevice.GetDeviceSelectorFromPairingState(true), BluetoothLEDevice.GetDeviceSelectorFromPairingState(true) })
         {
             try
             {
                 var w = DeviceInformation.CreateWatcher(selector, props, DeviceInformationKind.AssociationEndpoint);
-                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformation> added = (sender, d) => { _ = AddAsync(d); };
-                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformationUpdate> updated = (_, u) => Update(u);
-                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformationUpdate> removed = (_, u) => { lock (_items) _items.Remove(u.Id); Publish(); };
+                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformation> added = (sender, d) => { if (!_disposed) _ = AddAsync(d); };
+                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformationUpdate> updated = (_, u) => { if (!_disposed) Update(u); };
+                Windows.Foundation.TypedEventHandler<DeviceWatcher, DeviceInformationUpdate> removed = (_, u) =>
+                {
+                    if (_disposed) return;
+                    lock (_items) _items.Remove(u.Id);
+                    Publish();
+                };
                 w.Added += added;
                 w.Updated += updated;
                 w.Removed += removed;
@@ -67,13 +77,14 @@ public sealed class BluetoothService : IDisposable
 
     async Task AddAsync(DeviceInformation d)
     {
-        if (string.IsNullOrWhiteSpace(d.Name)) return;
+        if (_disposed || string.IsNullOrWhiteSpace(d.Name)) return;
         bool connected = d.Properties.TryGetValue(IsConnectedKey, out var c) && c is true;
         Guid? container = d.Properties.TryGetValue(ContainerKey, out var ct) && ct is Guid g ? g : null;
         var kind = BluetoothKind.Other;
         try
         {
             using var device = await BluetoothDevice.FromIdAsync(d.Id);
+            if (_disposed) return;
             if (device != null) kind = KindOf(device.ClassOfDevice);
         }
         catch (Exception) { } // a Low Energy device: no class of device
@@ -83,10 +94,12 @@ public sealed class BluetoothService : IDisposable
             try
             {
                 using var le = await BluetoothLEDevice.FromIdAsync(d.Id);
+                if (_disposed) return;
                 if (le != null) kind = KindOf(le.Appearance);
             }
             catch (Exception) { }
         }
+        if (_disposed) return;
         if (kind == BluetoothKind.Other) kind = Guess(d.Name);
         lock (_items)
         {
@@ -101,7 +114,7 @@ public sealed class BluetoothService : IDisposable
 
     void Update(DeviceInformationUpdate u)
     {
-        if (!u.Properties.TryGetValue(IsConnectedKey, out var c)) return;
+        if (_disposed || !u.Properties.TryGetValue(IsConnectedKey, out var c)) return;
         lock (_items)
         {
             if (!_items.TryGetValue(u.Id, out var it)) { _pending[u.Id] = c is true; return; }
@@ -110,24 +123,38 @@ public sealed class BluetoothService : IDisposable
         Publish();
     }
 
-    /// <summary>Makes the list (on the watcher's thread: which devices can be connected is read from Core Audio) and shows it on the UI thread.</summary>
+    /// <summary>Schedules a debounced publish so watcher bursts coalesce into one Core Audio read and UI update.</summary>
     void Publish()
+    {
+        lock (_gate)
+        {
+            if (_disposed) return;
+            try { _publishTimer?.Change(PublishDebounceMs, Timeout.Infinite); }
+            catch (ObjectDisposedException) { }
+        }
+    }
+
+    /// <summary>Makes the list (off the UI thread: which devices can be connected is read from Core Audio) and shows it on the UI thread.</summary>
+    void PublishNow()
     {
         if (_disposed) return;
         var audio = BluetoothAudio.Connectable(); // before the lock: it asks Core Audio
+        if (_disposed) return;
         List<BluetoothItem> list;
         int made;
         lock (_items)
         {
+            if (_disposed) return;
             list = _items.Values
                 .Select(i => i with { CanConnect = i.Container is Guid g && audio.Contains(g) })
                 .GroupBy(i => i.Name).Select(g => g.OrderByDescending(i => i.Connected).ThenBy(i => i.Kind == BluetoothKind.Other).First()) // a device paired both ways shows once
                 .OrderByDescending(i => i.Connected).ThenBy(i => i.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
             made = ++_made;
         }
+        if (_disposed) return;
         _ui.BeginInvoke(() =>
         {
-            if (made < _shown) return; // a later list is shown already (watchers' threads race)
+            if (_disposed || made < _shown) return; // a later list is shown already (watchers' threads race)
             _shown = made;
             var before = Devices.Where(d => d.Connected).Select(d => d.Container).ToHashSet();
             Devices = list;
@@ -135,7 +162,11 @@ public sealed class BluetoothService : IDisposable
             Changed?.Invoke();
             // A device that just connected reports its level a moment later.
             if (list.Any(d => d.Connected && !before.Contains(d.Container)))
-                _ = Task.Delay(3000).ContinueWith(_ => _ui.BeginInvoke(() => _ = ReadBatteriesAsync()));
+                _ = Task.Delay(3000).ContinueWith(_ =>
+                {
+                    if (_disposed) return;
+                    _ui.BeginInvoke(() => { if (!_disposed) _ = ReadBatteriesAsync(); });
+                });
         });
     }
 
@@ -167,6 +198,7 @@ public sealed class BluetoothService : IDisposable
     /// <summary>Reads the connected devices' battery levels; <see cref="Changed"/> when they differ from what was shown (UI thread).</summary>
     public async Task ReadBatteriesAsync()
     {
+        if (_disposed) return;
         var devices = Devices.Where(d => d.Connected && d.Container != null).ToList();
         if (devices.Count == 0 || Interlocked.Exchange(ref _reading, 1) == 1) return;
         try
@@ -174,6 +206,7 @@ public sealed class BluetoothService : IDisposable
             string filter = string.Join(" OR ", devices.Select(d => $"System.Devices.ContainerId:=\"{d.Container:B}\""));
             var nodes = await Windows.Devices.Enumeration.Pnp.PnpObject.FindAllAsync(Windows.Devices.Enumeration.Pnp.PnpObjectType.Device,
                 [BatteryKey, "System.ItemNameDisplay", "System.Devices.ContainerId"], filter);
+            if (_disposed) return;
             var levels = new Dictionary<Guid, int>();
             foreach (var d in devices)
             {
@@ -186,7 +219,7 @@ public sealed class BluetoothService : IDisposable
             }
             if (levels.Count == _batteries.Count && levels.All(kv => _batteries.TryGetValue(kv.Key, out int v) && v == kv.Value)) return;
             _batteries = levels;
-            Changed?.Invoke();
+            if (!_disposed) Changed?.Invoke();
         }
         catch (Exception ex) { Log.Debug("bluetooth: battery levels: " + ex.Message); }
         finally { Interlocked.Exchange(ref _reading, 0); }
@@ -206,7 +239,7 @@ public sealed class BluetoothService : IDisposable
     /// </summary>
     public async Task<bool> SetConnectedAsync(BluetoothItem d, bool connect)
     {
-        if (d.Container is not Guid container || !d.CanConnect || _busy.ContainsKey(container)) return false;
+        if (_disposed || d.Container is not Guid container || !d.CanConnect || _busy.ContainsKey(container)) return false;
         _busy[container] = connect;
         Changed?.Invoke();
         var waiter = (container, connect, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
@@ -215,7 +248,7 @@ public sealed class BluetoothService : IDisposable
         try
         {
             int took = await Task.Run(() => BluetoothAudio.Request(container, connect));
-            if (took > 0)
+            if (!_disposed && took > 0)
             {
                 Settle(); // a change that came while the request was being sent
                 done = await Task.WhenAny(waiter.Item3.Task, Task.Delay(connect ? ConnectWait : DisconnectWait)) == waiter.Item3.Task;
@@ -228,7 +261,7 @@ public sealed class BluetoothService : IDisposable
             _busy.Remove(container);
         }
         Log.Info($"bluetooth: {(connect ? "connect" : "disconnect")} {(done ? "done" : "did not happen")}");
-        Changed?.Invoke();
+        if (!_disposed) Changed?.Invoke();
         return done;
     }
 
@@ -281,12 +314,20 @@ public sealed class BluetoothService : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
+        System.Threading.Timer? timer;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            timer = _publishTimer;
+            _publishTimer = null;
+        }
         foreach (var w in _watchers)
             try { if (w.Status is DeviceWatcherStatus.Started or DeviceWatcherStatus.EnumerationCompleted) w.Stop(); } catch (Exception) { }
         foreach (var off in _unhook)
             try { off(); } catch (Exception) { }
         _unhook.Clear();
+        timer?.Dispose();
     }
 
     readonly List<Action> _unhook = new();

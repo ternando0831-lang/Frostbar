@@ -22,6 +22,8 @@ public sealed class AppBarHost : IDisposable
         public RECT Rect { get; internal set; }
         /// <summary>Freshly registered (ABM_NEW), or its SETPOS not answered: SETPOS must be sent even if the rectangle did not change.</summary>
         internal bool Fresh { get; set; } = true;
+        /// <summary>Whether Explorer accepted ABM_NEW for this bar (retried from New when false).</summary>
+        internal bool Registered { get; set; }
         /// <summary>The window's hook for Explorer's notifications (taken off with the bar).</summary>
         internal HwndSourceHook? Hook { get; set; }
     }
@@ -49,22 +51,36 @@ public sealed class AppBarHost : IDisposable
         // Explorer's notifications came once for each (2026-11-01 review, left then).
         bar.Hook = (IntPtr h, int msg, IntPtr wp, IntPtr lp, ref bool handled) => Hook(bar, msg, wp, lp);
         HwndSource.FromHwnd(hwnd)?.AddHook(bar.Hook);
-        New(bar);
         _bars.Add(bar);
-        Place(bar);
         _store.Update(s => { if (!s.AppBars.Contains(hwnd.ToInt64())) s.AppBars.Add(hwnd.ToInt64()); });
+        if (New(bar)) Place(bar);
         return bar;
     }
 
-    static void New(Bar bar)
+    bool New(Bar bar)
     {
         var d = new APPBARDATA { cbSize = Marshal.SizeOf<APPBARDATA>(), hWnd = bar.Hwnd, uCallbackMessage = CallbackMessage };
-        AppBarMessenger.Send(Native.ABM_NEW, ref d);
+        IntPtr res = AppBarMessenger.Send(Native.ABM_NEW, ref d, out bool answered);
+        if (answered && res == IntPtr.Zero)
+        {
+            // A previously timed-out ABM_NEW may have reached Explorer after all (Explorer answers FALSE when already registered).
+            var rm = new APPBARDATA { cbSize = Marshal.SizeOf<APPBARDATA>(), hWnd = bar.Hwnd };
+            AppBarMessenger.Send(Native.ABM_REMOVE, ref rm);
+            res = AppBarMessenger.Send(Native.ABM_NEW, ref d, out answered);
+        }
         bar.Fresh = true;
+        bar.Registered = answered && res != IntPtr.Zero;
+        if (!bar.Registered)
+        {
+            Log.Warn($"app bar {bar.Edge}: Explorer did not register it: asked again in 2 s");
+            AgainLater();
+        }
+        return bar.Registered;
     }
 
     public void Place(Bar b)
     {
+        if (!b.Registered && !New(b)) return;
         var mon = Monitors.Get(b.Monitor) ?? Monitors.Primary();
         int px = mon.Px(b.SizeDip);
         var r = mon.Bounds;
@@ -76,7 +92,14 @@ public sealed class AppBarHost : IDisposable
             case Native.ABE_LEFT: d.rc.Right = r.Left + px; break;
             case Native.ABE_RIGHT: d.rc.Left = r.Right - px; break;
         }
-        AppBarMessenger.Send(Native.ABM_QUERYPOS, ref d);
+        AppBarMessenger.Send(Native.ABM_QUERYPOS, ref d, out bool queried);
+        if (!queried)
+        {
+            b.Fresh = true;
+            Log.Warn($"app bar {b.Edge}: Explorer did not answer its query: asked again in 2 s");
+            AgainLater();
+            return;
+        }
         switch (b.Edge)
         {
             case Native.ABE_TOP: d.rc.Bottom = d.rc.Top + px; break;
@@ -132,7 +155,11 @@ public sealed class AppBarHost : IDisposable
     /// <summary>After an Explorer restart every registration is gone.</summary>
     public void RegisterAgain()
     {
-        foreach (var b in _bars) { New(b); Place(b); }
+        foreach (var b in _bars)
+        {
+            b.Registered = false;
+            if (New(b)) Place(b);
+        }
         Log.Info($"app bars registered again ({_bars.Count})");
     }
 
@@ -156,6 +183,7 @@ public sealed class AppBarHost : IDisposable
         var d = new APPBARDATA { cbSize = Marshal.SizeOf<APPBARDATA>(), hWnd = b.Hwnd };
         AppBarMessenger.Send(Native.ABM_REMOVE, ref d, out bool answered);
         if (!answered) Log.Warn($"app bar {b.Edge}: Explorer did not answer its removal (its strip may stay until Explorer drops it)");
+        b.Registered = false;
         if (b.Hook != null) HwndSource.FromHwnd(b.Hwnd)?.RemoveHook(b.Hook);
         b.Hook = null;
         _bars.Remove(b);

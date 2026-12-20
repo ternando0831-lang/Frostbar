@@ -108,8 +108,10 @@ public static class Materials
             // With the lens (the user's "B4", 2026-10-18): the lens gathers the light and holds the bright down itself; a
             // faint tint over it. Without it, the blurred backdrop as before.
             var lens = Lens(a, LensStyle.Clear);
-            var tint = lens != LensStyle.None ? (t.Dark ? C(0x28, 0x0C, 0x0C, 0x10) : C(0x10, 0xFF, 0xFF, 0xFF)) : t.Dark ? C(0x40, 0x28, 0x28, 0x28) : C(0x59, 0xF5, 0xF5, 0xF5);
-            return new Material(kind, Tinted(tint, a), t.Dark ? default : C(0x12, 0, 0, 0), radiusPx, 1, lens, Edge: true, Dark: t.Dark);
+            var tint = lens != LensStyle.None ? (t.Dark ? C(0x20, 0x0C, 0x0C, 0x10) : C(0x0C, 0xF4, 0xF8, 0xFF)) : t.Dark ? C(0x40, 0x28, 0x28, 0x28) : C(0x59, 0xF5, 0xF5, 0xF5);
+            // With the lens active, the shader renders its own optical edge without a dark 1px border (HighContrastEdges still adds ContrastRim).
+            var outline = lens != LensStyle.None || t.Dark ? default : C(0x12, 0, 0, 0);
+            return new Material(kind, Tinted(tint, a), outline, radiusPx, 1, lens, Edge: true, Dark: t.Dark);
         }
         return kind == MaterialKind.Blur
             ? new Material(kind, t.Dark ? C(0x66, 0x28, 0x28, 0x28) : C(0x80, 0xF5, 0xF5, 0xF5), t.Dark ? C(0x33, 255, 255, 255) : C(0x1A, 0, 0, 0), radiusPx)
@@ -127,8 +129,9 @@ public static class Materials
         {
             // With the lens (the user's "B4"): frosted 14 DIPs, the bright held down, so a lighter tint reads as well.
             var lens = Lens(a, LensStyle.Frosted);
-            var tint = lens != LensStyle.None ? (t.Dark ? C(0x68, 0x16, 0x16, 0x1A) : C(0x58, 0xF6, 0xF6, 0xF8)) : t.Dark ? C(0xB0, 0x26, 0x26, 0x26) : C(0xC2, 0xF7, 0xF7, 0xF7);
-            return new Material(MaterialKind.Blur, Tinted(tint, a), t.Dark ? default : C(0x14, 0, 0, 0), radiusPx, 0.85f, lens, Edge: true, Dark: t.Dark);
+            var tint = lens != LensStyle.None ? (t.Dark ? C(0x46, 0x12, 0x12, 0x16) : C(0x28, 0xF2, 0xF6, 0xFC)) : t.Dark ? C(0xB0, 0x26, 0x26, 0x26) : C(0xC2, 0xF7, 0xF7, 0xF7);
+            var outline = lens != LensStyle.None || t.Dark ? default : C(0x14, 0, 0, 0);
+            return new Material(MaterialKind.Blur, Tinted(tint, a), outline, radiusPx, 0.85f, lens, Edge: true, Dark: t.Dark);
         }
         return Kind(t, a) == MaterialKind.Blur
             ? new Material(MaterialKind.Blur, t.Dark ? C(0xC8, 0x26, 0x26, 0x26) : C(0xD6, 0xF7, 0xF7, 0xF7), rim, radiusPx)
@@ -153,8 +156,9 @@ public static class Materials
         {
             // With the lens (the user's "B4", 2026-10-18): light gathered, vivid, a faint tint.
             var lens = Lens(a, LensStyle.Frosted);
-            var tint = lens != LensStyle.None ? (t.Dark ? C(0x30, 0x0C, 0x0C, 0x10) : C(0x10, 0xFF, 0xFF, 0xFF)) : t.Dark ? C(0x48, 0x1C, 0x1C, 0x20) : C(0x70, 0xF8, 0xF8, 0xF8);
-            return new Material(MaterialKind.Blur, Tinted(tint, a), t.Dark ? default : C(0x14, 0, 0, 0), radiusPx, 1, lens, t.Dark ? PieceShadow : LightPieceShadow, Edge: true, Dark: t.Dark);
+            var tint = lens != LensStyle.None ? (t.Dark ? C(0x26, 0x0C, 0x0C, 0x10) : C(0x0E, 0xF4, 0xF8, 0xFF)) : t.Dark ? C(0x48, 0x1C, 0x1C, 0x20) : C(0x70, 0xF8, 0xF8, 0xF8);
+            var outline = lens != LensStyle.None || t.Dark ? default : C(0x14, 0, 0, 0);
+            return new Material(MaterialKind.Blur, Tinted(tint, a), outline, radiusPx, 1, lens, t.Dark ? PieceShadow : LightPieceShadow, Edge: true, Dark: t.Dark);
         }
         return Kind(t, a) == MaterialKind.Blur
             ? new Material(MaterialKind.Blur, t.Dark ? C(0xC8, 0x26, 0x26, 0x26) : C(0xD6, 0xF7, 0xF7, 0xF7), t.Dark ? C(0x30, 255, 255, 255) : C(0x1F, 0, 0, 0), radiusPx, 0, LensStyle.None, PieceShadow)

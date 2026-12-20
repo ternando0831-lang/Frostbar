@@ -3,6 +3,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using System.Windows.Shapes;
 using Frostbar.App.Common;
@@ -55,19 +56,33 @@ public sealed class IslandWindow : Window
     /// <summary>The activity's picture and what stands at the trailing end: carried from face to face.</summary>
     readonly Border _art = new() { Opacity = 0 };
     readonly Border _end = new() { Opacity = 0 };
-    readonly Border _keyline = new() { BorderThickness = new Thickness(1), IsHitTestVisible = false, Visibility = Visibility.Collapsed };
+    readonly Border _keyline = new() { BorderThickness = new Thickness(1), IsHitTestVisible = false, Visibility = Visibility.Collapsed, Opacity = 0 };
     readonly Border _second = new() { Background = Brushes.Black, Width = Layout.Height, Height = Layout.Height, CornerRadius = new CornerRadius(Layout.Height / 2), Opacity = 0 };
     IslandFace _face = new(IslandShape.Idle, null, null, null);
     IslandPlan _plan = Layout.For(IslandShape.Idle, null, false, null);
-    bool _animations = true, _darkBehind, _roundArt;
+    bool _animations = true, _darkBehind, _roundArt, _keyLineOn;
 
-    static readonly Brush Ink = new SolidColorBrush(Color.FromArgb(0xF2, 255, 255, 255));
-    static readonly Brush Dim = new SolidColorBrush(Color.FromArgb(0xA6, 255, 255, 255));
-    static readonly Brush Track = new SolidColorBrush(Color.FromArgb(0x40, 255, 255, 255));
+    // Cached elements of the current open face for in-place updates without rebuilding _layer.
+    StackPanel? _openWords;
+    TextBlock? _openTitle, _openDetail;
+    Border? _playPauseBtn;
+    bool _playPausePlaying;
+    Grid? _progressTrack;
+    Border? _progressFill;
+    double _progressRatio;
+
+    static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
+
+    static readonly Brush Ink = Freeze(new SolidColorBrush(Color.FromArgb(0xF2, 255, 255, 255)));
+    static readonly Brush Dim = Freeze(new SolidColorBrush(Color.FromArgb(0xA6, 255, 255, 255)));
+    static readonly Brush Track = Freeze(new SolidColorBrush(Color.FromArgb(0x40, 255, 255, 255)));
+    static readonly DropShadowEffect BodyShadow = Freeze(new DropShadowEffect { Color = Colors.Black, BlurRadius = 18, ShadowDepth = 4, Direction = 270, Opacity = 0.38 });
     static readonly Color Green = Color.FromRgb(0x30, 0xD1, 0x58), Red = Color.FromRgb(0xFF, 0x45, 0x3A), Purple = Color.FromRgb(0x7D, 0x7A, 0xFF), White = Colors.White;
 
     /// <summary>The island was clicked (open it, or close it when open).</summary>
     public event Action? Clicked;
+    /// <summary>The pointer entered the island.</summary>
+    public event Action? PointerEntered;
     /// <summary>The pointer left the opened island.</summary>
     public event Action? PointerLeft;
     /// <summary>A button of the opened island: "previous", "playpause", "next", "app".</summary>
@@ -82,16 +97,16 @@ public sealed class IslandWindow : Window
     public double ArtOpacity => _art.Opacity;
     public bool ArtTakesPointer => _art.IsHitTestVisible;
     /// <summary>The key line shows, and its colour (diagnostics).</summary>
-    public bool KeyLineShown => _keyline.Visibility == Visibility.Visible;
+    public bool KeyLineShown => _keyLineOn;
     public string? KeyLineColor => (_keyline.BorderBrush as SolidColorBrush)?.Color.ToString();
     /// <summary>Faces the island went to carrying its picture, and with nothing carried (diagnostics).</summary>
     public int Carried { get; private set; }
     public int Faded { get; private set; }
     public IslandShape Shape => _face.Shape;
     public IslandPlan Plan => _plan;
-    /// <summary>The island is still taking its shape (its spring, the second circle's fade; diagnostics: read it once it has stopped).</summary>
+    /// <summary>The island is still taking its shape (its spring, the second circle's fade/slide; diagnostics: read it once it has stopped).</summary>
     public bool Moving => Tween.Moving(_body, WidthProperty) || Tween.Moving(_body, HeightProperty) || Tween.Moving(_body, Canvas.LeftProperty)
-        || Tween.Moving(_art, WidthProperty) || Tween.Moving(_end, Canvas.LeftProperty) || Tween.Moving(_second, OpacityProperty);
+        || Tween.Moving(_art, WidthProperty) || Tween.Moving(_end, Canvas.LeftProperty) || Tween.Moving(_second, OpacityProperty) || Tween.Moving(_second, Canvas.LeftProperty);
     /// <summary>The words showing in the island now (diagnostics).</summary>
     public IReadOnlyList<string> Words => Texts(_layer).ToList();
     /// <summary>The buttons of the opened island (diagnostics: a spec clicks them).</summary>
@@ -133,14 +148,25 @@ public sealed class IslandWindow : Window
         Canvas.SetTop(_second, Hang);
         _body.SizeChanged += (_, _) => Place();
         Place();
-        _body.MouseLeftButtonUp += (_, e) => { if (!e.Handled) Clicked?.Invoke(); };
-        _body.MouseLeave += (_, _) => { if (_face.Shape == IslandShape.Open) PointerLeft?.Invoke(); };
+        bool bodyDown = false, artDown = false;
+        _body.MouseEnter += (_, _) => PointerEntered?.Invoke();
+        _body.MouseLeftButtonDown += (_, e) => { if (!e.Handled) bodyDown = true; };
+        _body.MouseLeftButtonUp += (_, e) =>
+        {
+            if (e.Handled || !bodyDown) { bodyDown = false; return; }
+            bodyDown = false;
+            Clicked?.Invoke();
+        };
+        _body.MouseLeave += (_, _) => { bodyDown = false; if (_face.Shape == IslandShape.Open) PointerLeft?.Invoke(); };
         // The picture opens the app once the island is open (closed, a click on it opens the island).
-        _art.MouseLeftButtonDown += (_, a) => { if (_face.Shape == IslandShape.Open) a.Handled = true; };
+        _art.MouseLeftButtonDown += (_, a) => { if (_face.Shape == IslandShape.Open) { artDown = true; a.Handled = true; } };
+        _art.MouseLeave += (_, _) => artDown = false;
         _art.MouseLeftButtonUp += (_, a) =>
         {
             if (_face.Shape != IslandShape.Open) return;
             a.Handled = true;
+            if (!artDown) return;
+            artDown = false;
             Pressed?.Invoke("app");
         };
         SourceInitialized += (_, _) => Native.AddExStyle(new WindowInteropHelper(this).Handle, Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
@@ -191,24 +217,29 @@ public sealed class IslandWindow : Window
         var was = _face;
         bool reshaped = plan.Body != _plan.Body || face.Shape != was.Shape || face.Notice != was.Notice || (face.Second == null) != (was.Second == null)
             || face.Main?.Key != was.Main?.Key || face.Main?.Kind != was.Main?.Kind;
+        bool growing = face.Shape == IslandShape.Open || plan.Body.Width > _plan.Body.Width;
         bool carry = reshaped && Layout.Carries(was.Shape, was.Main?.Key, face.Shape, face.Main?.Key);
-        bool artWas = _plan.Picture != null, endWas = _plan.End != null;
+        bool artWas = _plan.Picture != null, endWas = _plan.End != null, secondWas = _plan.Second != null;
         _face = face;
         _plan = plan;
-        Fill(face);
-        PaintKeyLine();
         if (!reshaped)
         {
-            // The same face freshened: the picture may have come meanwhile (an app's icon loaded after its progress began,
-            // its corners square, not the stand-in's round ones; the Gemini review, 2026-11-08).
+            // The same face freshened in place: keep existing controls so in-progress clicks are not broken,
+            // and update artwork/progress/play state incrementally.
+            UpdateInPlace(face, was);
+            PaintKeyLine();
             Place();
             return;
         }
+        Fill(face);
+        PaintKeyLine();
         if (carry) Carried++; else Faded++;
 
         bool calm = !_animations || ReduceMotion.Calms("island");
-        double ms = calm ? 0 : Motion.IslandMorph;
-        Func<double, double> ease = calm ? Tween.Out : Tween.Spring(Motion.IslandSpring);
+        double morphMs = growing ? Motion.IslandMorph : Motion.IslandMorphClose;
+        double springDamp = growing ? Motion.IslandSpring : Motion.IslandSpringClose;
+        double ms = calm ? 0 : morphMs;
+        Func<double, double> ease = calm ? Tween.Out : Tween.Spring(springDamp);
         // Shrinking, its height settles at most a little under its mark (not a sliver: Core's IslandLayout.Under).
         double fall = _body.Height - plan.Body.Height;
         var parts = new List<Tween.Part>
@@ -263,15 +294,55 @@ public sealed class IslandWindow : Window
         else Hide(_end);
         Tween.Together(ms, parts);
 
-        if (plan.Second is { } second) Canvas.SetLeft(_second, Wide / 2 + second.X);
-        Tween.To(_second, OpacityProperty, plan.Second != null ? 1 : 0, calm ? 0 : Motion.IslandContentIn, Tween.Out);
+        // Second activity circle: springs out from the island's trailing edge when appearing, and tucks back in when leaving.
+        double dockX = Wide / 2 + plan.Body.Right - Layout.Height;
+        if (plan.Second is { } second)
+        {
+            double targetX = Wide / 2 + second.X;
+            if (calm)
+            {
+                Tween.Stop(_second, Canvas.LeftProperty);
+                Tween.Stop(_second, OpacityProperty);
+                Canvas.SetLeft(_second, targetX);
+                _second.Opacity = 1;
+            }
+            else
+            {
+                if (!secondWas)
+                {
+                    Tween.Stop(_second, Canvas.LeftProperty);
+                    Canvas.SetLeft(_second, dockX);
+                }
+                Tween.To(_second, Canvas.LeftProperty, targetX, morphMs, ease);
+                Tween.To(_second, OpacityProperty, 1, Motion.IslandContentIn, Tween.Out);
+            }
+        }
+        else
+        {
+            if (calm)
+            {
+                Tween.Stop(_second, Canvas.LeftProperty);
+                Tween.Stop(_second, OpacityProperty);
+                _second.Opacity = 0;
+                _second.Child = null;
+            }
+            else if (secondWas)
+            {
+                Tween.To(_second, Canvas.LeftProperty, dockX, Motion.IslandContentIn, Tween.Out);
+                Tween.To(_second, OpacityProperty, 0, Motion.IslandContentIn, Tween.Out, () => { if (_plan.Second == null) _second.Child = null; });
+            }
+            else
+            {
+                Tween.To(_second, OpacityProperty, 0, Motion.IslandContentIn, Tween.Out, () => { if (_plan.Second == null) _second.Child = null; });
+            }
+        }
         // What comes in comes as the island nears its size (the iPhone's: the words never squeezed): nothing over the
         // spring's first part, then a fade.
         double wait = Motion.IslandContentWait;
         foreach (var e in fadeIn)
         {
             if (calm) { Tween.Stop(e, OpacityProperty); e.Opacity = 1; }
-            else { e.Opacity = 0; Tween.To(e, OpacityProperty, 1, Motion.IslandMorph, t => t <= wait ? 0 : Tween.Out((t - wait) / (1 - wait))); }
+            else { e.Opacity = 0; Tween.To(e, OpacityProperty, 1, morphMs, t => t <= wait ? 0 : Tween.Out((t - wait) / (1 - wait))); }
         }
         Place();
     }
@@ -291,12 +362,35 @@ public sealed class IslandWindow : Window
         e.Opacity = 0;
     }
 
-    /// <summary>The key line round the island and the circle beside it, in the colour of what shows.</summary>
+    /// <summary>The key line round the island and the circle beside it, in the colour of what shows, plus subtle depth shadow when lifted.</summary>
     void PaintKeyLine()
     {
         bool shown = Layout.KeyLine(_face.Shape, _darkBehind);
-        _keyline.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+        bool changed = shown != _keyLineOn;
+        _keyLineOn = shown;
         if (shown) _keyline.BorderBrush = KeyBrush(KeyOf(_face));
+        bool calm = !_animations || ReduceMotion.On;
+        if (changed)
+        {
+            if (shown)
+            {
+                _keyline.Visibility = Visibility.Visible;
+                if (calm) { Tween.Stop(_keyline, OpacityProperty); _keyline.Opacity = 1; }
+                else Tween.To(_keyline, OpacityProperty, 1, 160, Tween.Out);
+            }
+            else
+            {
+                if (calm) { Tween.Stop(_keyline, OpacityProperty); _keyline.Opacity = 0; _keyline.Visibility = Visibility.Collapsed; }
+                else Tween.To(_keyline, OpacityProperty, 0, 160, Tween.Out, () => { if (!_keyLineOn) _keyline.Visibility = Visibility.Collapsed; });
+            }
+        }
+        else if (shown && _keyline.Visibility != Visibility.Visible)
+        {
+            _keyline.Visibility = Visibility.Visible;
+            _keyline.Opacity = 1;
+        }
+        bool lifted = _face.Shape == IslandShape.Open || _plan.Body.Height > Layout.Height;
+        _body.Effect = lifted ? BodyShadow : null;
         bool second = shown && _plan.Second != null && _face.Second != null;
         _second.BorderThickness = second ? new Thickness(1) : default;
         _second.BorderBrush = second ? KeyBrush(_face.Second!.Kind == IslandKind.Playing ? _face.Second.Tint : White) : null;
@@ -308,12 +402,45 @@ public sealed class IslandWindow : Window
         ? n.Kind switch { NoticeKind.Headphones => Green, NoticeKind.Battery => Red, NoticeKind.Focus when n.On => Purple, _ => White }
         : f.Main is { Kind: IslandKind.Playing } m ? m.Tint : White;
 
+    /// <summary>Updates the current face in place when the shape and identity are unchanged.</summary>
+    void UpdateInPlace(IslandFace f, IslandFace was)
+    {
+        if (f.Second != was.Second && f.Second is { } s) _second.Child = SecondPicture(s);
+        if (f.Main is not { } main || f.Shape is not (IslandShape.Compact or IslandShape.Open)) return;
+        if (!ReferenceEquals(main.Picture, was.Main?.Picture)) FillArt(main);
+        if (main.Kind == IslandKind.Playing && main.Tint != was.Main?.Tint) FillEnd(main);
+        else if (main.Kind == IslandKind.Progress && Math.Abs(main.Progress - (was.Main?.Progress ?? double.NaN)) > 1e-6) FillEnd(main);
+        if (f.Shape != IslandShape.Open) return;
+        if (_openTitle != null && _openTitle.Text != main.Title) _openTitle.Text = main.Title;
+        if (_openDetail != null)
+        {
+            if (_openDetail.Text != main.Detail) _openDetail.Text = main.Detail;
+            if (main.Kind == IslandKind.Playing && _openWords != null)
+            {
+                if (main.Detail.Length > 0 && !_openWords.Children.Contains(_openDetail)) _openWords.Children.Add(_openDetail);
+                else if (main.Detail.Length == 0) _openWords.Children.Remove(_openDetail);
+            }
+        }
+        if (main.Kind == IslandKind.Playing && _playPauseBtn != null && _playPausePlaying != main.Playing)
+            SetPlayPauseGlyph(main.Playing, animate: true);
+        if (main.Kind == IslandKind.Progress && _progressTrack != null && _progressFill != null)
+        {
+            _progressRatio = main.Progress < 0 ? 0.3 : Math.Clamp(main.Progress, 0, 1);
+            if (_progressTrack.ActualWidth > 0) _progressFill.Width = Math.Max(4, _progressTrack.ActualWidth * _progressRatio);
+        }
+    }
+
     /// <summary>What is in the island for <paramref name="f"/>, made again (where the picture and the meter go is <see cref="Show"/>'s).</summary>
     void Fill(IslandFace f)
     {
         _layer.Children.Clear();
         _buttons.Clear();
-        _second.Child = f.Second is { } s ? SecondPicture(s) : null;
+        _openWords = null;
+        _openTitle = _openDetail = null;
+        _playPauseBtn = null;
+        _progressTrack = null;
+        _progressFill = null;
+        if (f.Second is { } s) _second.Child = SecondPicture(s);
         if (f.Main is { } main && f.Shape is IslandShape.Compact or IslandShape.Open)
         {
             FillArt(main);
@@ -441,15 +568,19 @@ public sealed class IslandWindow : Window
     {
         const double pad = Layout.Margin, art = Layout.Art;
         var head = new Grid { Height = art, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(pad + art + 12, pad, pad + Layout.MeterWidth + 12, 0) };
-        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Cursor = Cursors.Hand };
-        words.Children.Add(Text(m.Title, 14, Ink, FontWeights.SemiBold));
-        if (m.Detail.Length > 0) words.Children.Add(Text(m.Detail, 12, Dim, FontWeights.Medium));
+        var words = _openWords = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+        _openTitle = Text(m.Title, 14, Ink, FontWeights.SemiBold);
+        _openDetail = Text(m.Detail, 12, Dim, FontWeights.Medium);
+        words.Children.Add(_openTitle);
+        if (m.Detail.Length > 0) words.Children.Add(_openDetail);
         Press(words, "app");
         head.Children.Add(words);
         _layer.Children.Add(head);
         var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(0, 0, 0, pad) };
         buttons.Children.Add(Button(Glyphs.Previous, 18, "previous"));
-        buttons.Children.Add(Button(m.Playing ? Glyphs.Pause : Glyphs.Play, 24, "playpause"));
+        _playPauseBtn = Button(m.Playing ? Glyphs.Pause : Glyphs.Play, 24, "playpause");
+        _playPausePlaying = m.Playing;
+        buttons.Children.Add(_playPauseBtn);
         buttons.Children.Add(Button(Glyphs.Next, 18, "next"));
         _layer.Children.Add(buttons);
     }
@@ -459,16 +590,19 @@ public sealed class IslandWindow : Window
     {
         const double pad = Layout.Margin, icon = Layout.Icon;
         var head = new Grid { Height = icon, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(pad + icon + 12, pad, pad, 0) };
-        var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-        words.Children.Add(Text(m.Title, 14, Ink, FontWeights.SemiBold));
-        words.Children.Add(Text(m.Detail, 12, Dim, FontWeights.Medium));
+        var words = _openWords = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Cursor = Cursors.Hand };
+        _openTitle = Text(m.Title, 14, Ink, FontWeights.SemiBold);
+        _openDetail = Text(m.Detail, 12, Dim, FontWeights.Medium);
+        words.Children.Add(_openTitle);
+        words.Children.Add(_openDetail);
+        Press(words, "app");
         head.Children.Add(words);
         _layer.Children.Add(head);
-        var track = new Grid { Height = 4, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(pad, 0, pad, pad) };
+        var track = _progressTrack = new Grid { Height = 4, VerticalAlignment = VerticalAlignment.Bottom, Margin = new Thickness(pad, 0, pad, pad) };
         track.Children.Add(new Border { Background = Track, CornerRadius = new CornerRadius(2) });
-        double p = m.Progress < 0 ? 0.3 : Math.Clamp(m.Progress, 0, 1);
-        var fill = new Border { Background = Ink, CornerRadius = new CornerRadius(2), HorizontalAlignment = HorizontalAlignment.Left };
-        track.SizeChanged += (_, e) => fill.Width = Math.Max(4, e.NewSize.Width * p);
+        _progressRatio = m.Progress < 0 ? 0.3 : Math.Clamp(m.Progress, 0, 1);
+        var fill = _progressFill = new Border { Background = Ink, CornerRadius = new CornerRadius(2), HorizontalAlignment = HorizontalAlignment.Left };
+        track.SizeChanged += (_, e) => fill.Width = Math.Max(4, e.NewSize.Width * _progressRatio);
         track.Children.Add(fill);
         _layer.Children.Add(track);
     }
@@ -550,19 +684,73 @@ public sealed class IslandWindow : Window
         return grid;
     }
 
-    FrameworkElement Button(Geometry glyph, double size, string name)
+    Border Button(Geometry glyph, double size, string name)
     {
-        var b = new Border { Width = 52, Height = 30, Background = Brushes.Transparent, Cursor = Cursors.Hand, Child = Center(Glyphs.Fill(glyph, size, Ink)) };
+        var bg = new SolidColorBrush(Color.FromArgb(0, 255, 255, 255));
+        var scale = new ScaleTransform(1, 1);
+        var b = new Border
+        {
+            Width = 52, Height = 30, Background = bg, CornerRadius = new CornerRadius(15), Cursor = Cursors.Hand,
+            RenderTransformOrigin = new Point(0.5, 0.5), RenderTransform = scale,
+            Child = Center(Glyphs.Fill(glyph, size, Ink)),
+        };
+        var hover = Color.FromArgb(0x22, 255, 255, 255);
+        var clear = Color.FromArgb(0, 255, 255, 255);
+        b.MouseEnter += (_, _) =>
+        {
+            if (_animations) Tween.To(bg, hover, 80);
+            else bg.Color = hover;
+        };
+        b.MouseLeave += (_, _) =>
+        {
+            if (_animations) Tween.To(bg, clear, 100);
+            else bg.Color = clear;
+            if (_animations && !ReduceMotion.On) Tween.To(scale, 1.0, 160, Tween.Out);
+            else { Tween.Stop(scale, ScaleTransform.ScaleXProperty); scale.ScaleX = scale.ScaleY = 1.0; }
+        };
+        b.MouseLeftButtonDown += (_, _) =>
+        {
+            if (_animations && !ReduceMotion.On) Tween.To(scale, 0.90, Motion.BouncePress, Tween.Out);
+        };
+        b.MouseLeftButtonUp += (_, _) =>
+        {
+            if (_animations && !ReduceMotion.On) Tween.To(scale, 1.0, 180, Tween.Spring(0.7));
+            else { Tween.Stop(scale, ScaleTransform.ScaleXProperty); scale.ScaleX = scale.ScaleY = 1.0; }
+        };
         Press(b, name);
         return b;
     }
 
-    /// <summary>A part of the opened island that does something: pressed, it says so (and the island does not take the click as its own).</summary>
+    void SetPlayPauseGlyph(bool playing, bool animate)
+    {
+        if (_playPauseBtn == null) return;
+        _playPausePlaying = playing;
+        var p = Center(Glyphs.Fill(playing ? Glyphs.Pause : Glyphs.Play, 24, Ink));
+        _playPauseBtn.Child = p;
+        if (!animate || !_animations) return;
+        double small = ReduceMotion.Calms("glyphPop") ? 1 : 0.55;
+        var scale = new ScaleTransform(small, small);
+        p.RenderTransformOrigin = new Point(0.5, 0.5);
+        p.RenderTransform = scale;
+        p.Opacity = 0;
+        Tween.To(scale, 1.0, Motion.GlyphPop, Tween.Spring(Motion.GlyphPopDamping));
+        Tween.To(p, OpacityProperty, 1.0, Motion.GlyphPop * 0.4);
+    }
+
+    /// <summary>A part of the opened island that does something: pressed and released on it, it says so (and the island does not take the click as its own).</summary>
     void Press(FrameworkElement e, string name)
     {
         _buttons[name] = e;
-        e.MouseLeftButtonDown += (_, a) => a.Handled = true;
-        e.MouseLeftButtonUp += (_, a) => { a.Handled = true; Pressed?.Invoke(name); };
+        bool down = false;
+        e.MouseLeftButtonDown += (_, a) => { a.Handled = true; down = true; };
+        e.MouseLeave += (_, _) => down = false;
+        e.MouseLeftButtonUp += (_, a) =>
+        {
+            a.Handled = true;
+            if (!down) return;
+            down = false;
+            Pressed?.Invoke(name);
+        };
     }
 
     static FrameworkElement Center(FrameworkElement e)
@@ -593,7 +781,7 @@ public sealed class IslandWindow : Window
     /// </summary>
     public static Color TintOf(BitmapSource? art)
     {
-        if (art == null) return Color.FromArgb(0xD9, 255, 255, 255);
+        if (art == null || art.PixelWidth <= 0 || art.PixelHeight <= 0) return Color.FromArgb(0xD9, 255, 255, 255);
         try
         {
             var small = new TransformedBitmap(new FormatConvertedBitmap(art, PixelFormats.Bgra32, null, 0), new ScaleTransform(8.0 / art.PixelWidth, 8.0 / art.PixelHeight));
@@ -601,6 +789,7 @@ public sealed class IslandWindow : Window
             small.CopyPixels(px, small.PixelWidth * 4, 0);
             double r = 0, g = 0, b = 0;
             int n = px.Length / 4;
+            if (n <= 0) return Color.FromArgb(0xD9, 255, 255, 255);
             for (int i = 0; i < px.Length; i += 4) { b += px[i]; g += px[i + 1]; r += px[i + 2]; }
             (r, g, b) = (r / n, g / n, b / n);
             double max = Math.Max(r, Math.Max(g, b)), min = Math.Min(r, Math.Min(g, b));

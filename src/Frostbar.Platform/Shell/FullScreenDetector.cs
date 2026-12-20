@@ -1,4 +1,5 @@
 using System.Windows.Threading;
+using Frostbar.Core.Shell;
 using Frostbar.Platform.Infrastructure;
 using Frostbar.Platform.Interop;
 
@@ -16,6 +17,8 @@ namespace Frostbar.Platform.Shell;
 /// </summary>
 public sealed class FullScreenDetector : IDisposable
 {
+    readonly record struct BackingTarget(IntPtr Hwnd, RECT Rect);
+
     const string WatchJob = "fullscreen";
     readonly Func<IntPtr, bool> _isOwnWindow;
     readonly BackgroundTicker _ticker;
@@ -23,9 +26,13 @@ public sealed class FullScreenDetector : IDisposable
     readonly Dictionary<IntPtr, bool> _explorerSays = new();
     readonly Dictionary<IntPtr, bool> _state = new();
     bool _watching;
-    // Ticker thread only: what the foreground was at the last look.
+    // Written on the UI thread in Evaluate(), read on the ticker thread in Watch().
+    volatile BackingTarget[] _watchTargets = [];
+    // Ticker thread only: what the foreground (or backed Explorer targets) was at the last look.
     IntPtr _seenWindow;
     RECT _seenRect;
+    bool _seenCloaked;
+    BackingTarget[]? _notifiedTargets;
     IntPtr _hook;
     readonly Native.WinEventProc _proc;
 
@@ -50,15 +57,36 @@ public sealed class FullScreenDetector : IDisposable
         _hook = Native.SetWinEventHook(Native.EVENT_SYSTEM_FOREGROUND, Native.EVENT_SYSTEM_FOREGROUND, IntPtr.Zero, _proc, 0, 0, Native.WINEVENT_OUTOFCONTEXT);
     }
 
-    /// <summary>Ticker thread: has the foreground window, or its rectangle, changed since the last look?</summary>
+    /// <summary>
+    /// Ticker thread: has the foreground window, its cloaked state, its rectangle, or an Explorer-backed fullscreen
+    /// window's visibility/rectangle changed since the last look?
+    /// </summary>
     void Watch()
     {
         var fg = Native.GetForegroundWindow();
         Native.GetWindowRect(fg, out var r);
-        if (fg == _seenWindow && r.Left == _seenRect.Left && r.Top == _seenRect.Top && r.Right == _seenRect.Right && r.Bottom == _seenRect.Bottom) return;
-        _seenWindow = fg;
-        _seenRect = r;
-        _ui.BeginInvoke(DispatcherPriority.Normal, Evaluate);
+        bool cloaked = fg != IntPtr.Zero && Native.Cloaked(fg);
+        if (fg != _seenWindow || cloaked != _seenCloaked || r.Left != _seenRect.Left || r.Top != _seenRect.Top || r.Right != _seenRect.Right || r.Bottom != _seenRect.Bottom)
+        {
+            _seenWindow = fg;
+            _seenRect = r;
+            _seenCloaked = cloaked;
+            _ui.BeginInvoke(DispatcherPriority.Normal, Evaluate);
+            return;
+        }
+        var targets = _watchTargets;
+        if (targets.Length == 0 || ReferenceEquals(targets, _notifiedTargets)) return;
+        foreach (var t in targets)
+        {
+            if (!Native.IsWindowVisible(t.Hwnd) || Native.IsIconic(t.Hwnd) || Native.Cloaked(t.Hwnd)
+                || !Native.GetWindowRect(t.Hwnd, out var tr)
+                || tr.Left != t.Rect.Left || tr.Top != t.Rect.Top || tr.Right != t.Rect.Right || tr.Bottom != t.Rect.Bottom)
+            {
+                _notifiedTargets = targets;
+                _ui.BeginInvoke(DispatcherPriority.Normal, Evaluate);
+                return;
+            }
+        }
     }
 
     readonly DispatcherTimer _settle;
@@ -83,6 +111,19 @@ public sealed class FullScreenDetector : IDisposable
     }
 
     /// <summary>
+    /// The virtual desktop changed: an Explorer fullscreen notification from the previous desktop may not be followed
+    /// by a "left" notice when switching to an empty desktop; any fullscreen window on the new desktop is still seen
+    /// by its rectangle (and re-checked once Windows settles).
+    /// </summary>
+    public void DesktopChanged()
+    {
+        _explorerSays.Clear();
+        Evaluate();
+        _settle.Stop();
+        _settle.Start();
+    }
+
+    /// <summary>
     /// The displays changed: the monitors gone are forgotten (one kept as full screen kept the 100 ms watch going, and
     /// its "left" never came), and the rest looked at again.
     /// </summary>
@@ -97,15 +138,28 @@ public sealed class FullScreenDetector : IDisposable
     public void Evaluate()
     {
         var covered = ForegroundCoveredMonitor(out string who);
+        List<BackingTarget>? backingTargets = null;
         foreach (var m in Monitors.All())
         {
-            bool byExplorer = _explorerSays.GetValueOrDefault(m.Handle) && !TopCoverIsOurs(m), byCover = covered == m.Handle;
-            bool fs = byExplorer || byCover;
+            bool byCover = covered == m.Handle;
+            IntPtr backing = IntPtr.Zero;
+            RECT backingRect = default;
+            string backingWho = "";
+            if (!byCover && _explorerSays.GetValueOrDefault(m.Handle))
+            {
+                (backing, backingRect) = ExplorerBackingWindow(m, out backingWho);
+                if (backing != IntPtr.Zero) (backingTargets ??= new()).Add(new BackingTarget(backing, backingRect));
+            }
+            bool byExplorer = backing != IntPtr.Zero;
+            bool fs = byCover || byExplorer;
             if (_state.GetValueOrDefault(m.Handle) == fs) continue;
             _state[m.Handle] = fs;
-            Log.Info(fs ? $"fullscreen entered on {m.Device} ({(byCover ? "covered by " + who : "Explorer's notification")})" : $"fullscreen left on {m.Device}");
+            Log.Info(fs
+                ? $"fullscreen entered on {m.Device} ({(byCover ? "covered by " + who : "Explorer's notification, " + backingWho)})"
+                : $"fullscreen left on {m.Device}");
             Changed?.Invoke(m.Handle, fs);
         }
+        _watchTargets = backingTargets is { Count: > 0 } ? backingTargets.ToArray() : [];
         bool any = _state.Values.Any(v => v);
         if (any && !_watching)
         {
@@ -119,23 +173,55 @@ public sealed class FullScreenDetector : IDisposable
         }
     }
 
+    static bool IsInvisibleLayered(IntPtr h, long exStyle) =>
+        (exStyle & Native.WS_EX_LAYERED) != 0
+        && Native.GetLayeredWindowAttributes(h, out _, out byte alpha, out uint flags)
+        && (flags & 2 /*LWA_ALPHA*/) != 0
+        && alpha == 0;
+
     /// <summary>
-    /// Explorer also takes our own topmost overlays for fullscreen apps (2026-10-12: the menu's click shield made the
-    /// bar hide and close the menu it had just opened). Its claim is ignored when the topmost window covering the
-    /// monitor is one of ours.
+    /// Explorer mistakes transparent click-through overlays (such as agent cursor overlays) and our own topmost overlays
+    /// for fullscreen apps, and can also leave ABN_FULLSCREENAPP(TRUE) active after the app closes. Walk Z-order from
+    /// top to bottom, skipping overlays and shell surfaces, to verify an actual fullscreen window backs the claim.
     /// </summary>
-    bool TopCoverIsOurs(MonitorInfo m)
+    (IntPtr Hwnd, RECT Rect) ExplorerBackingWindow(MonitorInfo m, out string who)
     {
-        IntPtr top = IntPtr.Zero;
+        who = "";
+        IntPtr found = IntPtr.Zero;
+        string foundCls = "";
+        RECT foundRect = default;
         Native.EnumWindows((h, _) =>
         {
-            if (!Native.IsWindowVisible(h) || Native.Cloaked(h)) return true;
-            Native.GetWindowRect(h, out var r);
-            if (!r.Contains(m.Bounds) || Native.ClassName(h) is "Progman" or "WorkerW") return true;
-            top = h;
-            return false;
+            if (!Native.IsWindowVisible(h) || Native.IsIconic(h) || Native.Cloaked(h)) return true;
+            if (!Native.GetWindowRect(h, out var r) || r.Width <= 1 || r.Height <= 1 || !r.Intersects(m.Bounds)) return true;
+            string cls = Native.ClassName(h);
+            long ex = Native.ExStyle(h);
+            var candidate = new FullScreenRules.CoverCandidate(
+                Handle: h,
+                IsOwn: _isOwnWindow(h),
+                ClassName: cls,
+                Style: Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64(),
+                ExStyle: ex,
+                Zoomed: Native.IsZoomed(h),
+                CoversMonitor: r.Contains(m.Bounds),
+                HasOwner: Native.GetWindow(h, Native.GW_OWNER) != IntPtr.Zero,
+                InvisibleAlpha: IsInvisibleLayered(h, ex));
+            switch (FullScreenRules.DecideCover(candidate))
+            {
+                case FullScreenRules.CoverDecision.Skip: return true;
+                case FullScreenRules.CoverDecision.Fullscreen:
+                    found = h;
+                    foundCls = cls;
+                    foundRect = r;
+                    return false;
+                case FullScreenRules.CoverDecision.NotFullscreen:
+                    return false;
+            }
+            return true;
         }, IntPtr.Zero);
-        return top != IntPtr.Zero && _isOwnWindow(top);
+        if (found == IntPtr.Zero) return (IntPtr.Zero, default);
+        who = $"{foundCls} of {Path.GetFileName(Native.ProcessPath(Native.ProcessId(found)) ?? "?")}";
+        return (found, foundRect);
     }
 
     IntPtr ForegroundCoveredMonitor(out string who) => FrontCovers(_isOwnWindow, out who);
@@ -150,9 +236,11 @@ public sealed class FullScreenDetector : IDisposable
         who = "";
         var fg = Native.GetForegroundWindow();
         if (fg == IntPtr.Zero || fg == Native.GetShellWindow() || isOwnWindow(fg)) return IntPtr.Zero;
-        if (!Native.IsWindowVisible(fg) || Native.Cloaked(fg)) return IntPtr.Zero;
+        if (!Native.IsWindowVisible(fg) || Native.IsIconic(fg) || Native.Cloaked(fg)) return IntPtr.Zero;
         var cls = Native.ClassName(fg);
-        if (cls is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd" or "ForegroundStaging") return IntPtr.Zero;
+        if (FullScreenRules.IsIgnoredShellClass(cls)) return IntPtr.Zero;
+        long ex = Native.ExStyle(fg);
+        if (FullScreenRules.IsOverlayExStyle(ex) || IsInvisibleLayered(fg, ex)) return IntPtr.Zero;
         var mon = Monitors.Of(fg);
         if (mon == null) return IntPtr.Zero;
         Native.GetWindowRect(fg, out var r);
@@ -160,8 +248,7 @@ public sealed class FullScreenDetector : IDisposable
         // An ordinary maximized window covers the monitor whenever nothing reserves screen space (Explorer restarting,
         // our bars re-registering): that is not a fullscreen app (2026-10-12: a maximized Bipane hid the menu bar).
         // Fullscreen apps use borderless windows; a maximized window without a caption still counts.
-        const long WS_CAPTION = 0x00C00000;
-        if (Native.IsZoomed(fg) && (Native.GetWindowLongPtr(fg, Native.GWL_STYLE).ToInt64() & WS_CAPTION) == WS_CAPTION) return IntPtr.Zero;
+        if (FullScreenRules.IsStandardMaximized(Native.IsZoomed(fg), Native.GetWindowLongPtr(fg, Native.GWL_STYLE).ToInt64())) return IntPtr.Zero;
         who = $"{cls} of {Path.GetFileName(Native.ProcessPath(Native.ProcessId(fg)) ?? "?")}";
         return mon.Handle;
     }
@@ -169,6 +256,7 @@ public sealed class FullScreenDetector : IDisposable
     public void Dispose()
     {
         _settle.Stop();
+        _watchTargets = [];
         if (_watching) _ticker.Remove(WatchJob);
         _watching = false;
         if (_hook != IntPtr.Zero) Native.UnhookWinEvent(_hook);

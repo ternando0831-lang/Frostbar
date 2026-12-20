@@ -24,7 +24,7 @@ namespace Frostbar.App.Menus;
 public sealed class MenuPopup : Window
 {
     public const double Pad = 5, RowHeight = 22, SeparatorHeight = 9, MinWidthDip = 220, RadiusDip = GlassShape.Menu, IconDip = 16;
-    readonly List<(MenuItem item, Border row, TextBlock label, TextBlock? keys, Path? arrow)> _rows = new();
+    readonly List<(MenuItem item, Border row, TextBlock label, TextBlock? keys, Path? arrow, Path? check)> _rows = new();
     readonly Brush _text, _dim, _accent;
     readonly WindowBackdrop _backdrop;
     readonly bool _animate;
@@ -50,6 +50,7 @@ public sealed class MenuPopup : Window
     /// <param name="icons">Where the items' icons come from (<see cref="MenuItem.Icon"/>); without it the items show none.</param>
     public MenuPopup(Menu menu, ThemeSnapshot theme, Material material, Func<Shortcut, string> formatKeys, IconService? icons = null)
     {
+        ShellStyles.EnsureInstalled(theme);
         Menu = menu;
         _icons = icons;
         Title = "Frostbar.Menu";
@@ -69,27 +70,38 @@ public sealed class MenuPopup : Window
         _animate = theme.Animations;
         _text = Materials.Text(theme);
         var tc = ((SolidColorBrush)_text).Color;
-        _dim = new SolidColorBrush(Color.FromArgb((byte)(tc.A * 0.45), tc.R, tc.G, tc.B));
-        _accent = new SolidColorBrush(Color.FromRgb(theme.Accent.R, theme.Accent.G, theme.Accent.B));
+        var dim = new SolidColorBrush(Color.FromArgb((byte)(tc.A * 0.45), tc.R, tc.G, tc.B));
+        dim.Freeze();
+        _dim = dim;
+        var accent = new SolidColorBrush(Color.FromRgb(theme.Accent.R, theme.Accent.G, theme.Accent.B));
+        accent.Freeze();
+        _accent = accent;
 
         var panel = new StackPanel { Margin = new Thickness(Pad), MinWidth = MinWidthDip };
+        bool anyChecked = menu.Items.Any(i => !i.IsSeparator && i.Checked);
         foreach (var item in menu.Items)
         {
             if (item.IsSeparator)
             {
-                panel.Children.Add(new Border { Height = SeparatorHeight, Child = new Rectangle { Height = 1, Margin = new Thickness(8, 0, 8, 0), Fill = _dim, Opacity = 0.5, VerticalAlignment = VerticalAlignment.Center } });
-                _rows.Add((item, new Border(), new TextBlock(), null, null));
+                panel.Children.Add(new Border { Height = SeparatorHeight, Child = new Rectangle { Height = 1, Margin = new Thickness(10, 0, 10, 0), Fill = _dim, Opacity = 0.30, VerticalAlignment = VerticalAlignment.Center } });
+                _rows.Add((item, new Border(), new TextBlock(), null, null, null));
                 continue;
             }
             var grid = new Grid { Height = RowHeight };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
+            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(anyChecked ? 18 : 10) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var check = new TextBlock { Text = item.Checked ? "✓" : "", VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center };
+            Brush ink = item.Enabled ? _text : _dim;
+            Path? check = item.Checked ? Glyphs.Stroke(Glyphs.Check, 11, ink, 1.7) : null;
+            if (check != null)
+            {
+                check.HorizontalAlignment = HorizontalAlignment.Center;
+                check.VerticalAlignment = VerticalAlignment.Center;
+            }
             var label = new TextBlock { Text = item.Label, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 420, Margin = new Thickness(0, 0, 24, 0) };
-            TextBlock? keys = item.Shortcut is { } sc ? new TextBlock { Text = formatKeys(sc), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0) } : null;
+            TextBlock? keys = item.Shortcut is { } sc ? new TextBlock { Text = formatKeys(sc), VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) } : null;
             // A submenu's row ends in a chevron (macOS's ›) where keys would stand.
-            Path? arrow = item.Children != null ? Glyphs.Stroke(Glyphs.Chevron, 11, item.Enabled ? _text : _dim, 1.6) : null;
+            Path? arrow = item.Children != null ? Glyphs.Stroke(Glyphs.Chevron, 11, ink, 1.6) : null;
             // An app's or a document's icon before its name (the system menu's Recent Items, as macOS shows them).
             FrameworkElement named = label;
             if (item.Icon is { } source && icons != null)
@@ -104,7 +116,7 @@ public sealed class MenuPopup : Window
                 named = box;
             }
             Grid.SetColumn(named, 1);
-            grid.Children.Add(check);
+            if (check != null) grid.Children.Add(check);
             grid.Children.Add(named);
             if (keys != null) { Grid.SetColumn(keys, 2); grid.Children.Add(keys); }
             if (arrow != null)
@@ -124,8 +136,8 @@ public sealed class MenuPopup : Window
             // of an open submenu stays lit (the pointer has gone into the submenu).
             row.MouseLeave += (_, _) => { if (IsHitTestVisible && _highlight == index && OpenChild != index) SetHighlight(-1); };
             row.MouseLeftButtonUp += (_, e) => { e.Handled = true; Clicked?.Invoke(index); };
-            _rows.Add((item, row, label, keys, arrow));
-            check.Foreground = label.Foreground = item.Enabled ? _text : _dim;
+            _rows.Add((item, row, label, keys, arrow, check));
+            label.Foreground = ink;
             if (keys != null) keys.Foreground = _dim;
             panel.Children.Add(row);
         }
@@ -133,7 +145,7 @@ public sealed class MenuPopup : Window
         Content = panel; // in a scrolling viewer only when it is taller than its room (FitHeight)
         if (_pictures.Count > 0 && _icons != null) _icons.Loaded += OnIconLoaded;
 
-        _backdrop = new WindowBackdrop(this, material);
+        _backdrop = new WindowBackdrop(this, material, adapts: true);
         // The glass suits what is behind it (item 4, the user's "A", 2026-10-19): light over a white window, its text dark.
         _appearanceDark = _toneDark = theme.Dark;
         _backdrop.ToneChanged += (_, dark) =>
@@ -143,7 +155,6 @@ public sealed class MenuPopup : Window
             for (int i = 0; i < _rows.Count; i++)
                 if (!_rows[i].item.IsSeparator) Paint(i, i == _highlight);
         };
-        _backdrop.Adapts = true;
         PressLight.Attach(this, () => _animate && _backdrop.Glassy);
         SourceInitialized += (_, _) =>
         {
@@ -222,14 +233,14 @@ public sealed class MenuPopup : Window
 
     void Paint(int i, bool on)
     {
-        var (item, row, label, keys, arrow) = _rows[i];
+        var (item, row, label, keys, arrow, check) = _rows[i];
         var tone = Inks.For(_toneDark, _appearanceDark);
         Brush Ink(Brush b) => tone?.Ink(b) ?? b;
         row.Background = on ? _accent : Brushes.Transparent;
         label.Foreground = on ? Brushes.White : Ink(item.Enabled ? _text : _dim);
         if (keys != null) keys.Foreground = on ? Brushes.White : Ink(_dim);
         if (arrow != null) arrow.Stroke = label.Foreground;
-        if (((Grid)row.Child).Children[0] is TextBlock check) check.Foreground = label.Foreground;
+        if (check != null) check.Stroke = label.Foreground;
     }
 
     /// <summary>Next selectable row from <paramref name="from"/> in <paramref name="step"/> direction (wraps).</summary>
@@ -246,12 +257,21 @@ public sealed class MenuPopup : Window
         return -1;
     }
 
+    internal Size MeasureDesired(double room)
+    {
+        FitHeight(room);
+        UIElement target = (UIElement?)_scroll ?? _list;
+        target.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
+        return target.DesiredSize;
+    }
+
     /// <summary>Shows the menu with its top-left at (x, y) in DIPs, kept on the monitor.</summary>
     /// <param name="screenBottomDip">The bottom of the room it may take (the work area's): taller, it scrolls.</param>
     public void ShowAt(double x, double y, double screenRightDip, double screenBottomDip = double.PositiveInfinity)
     {
+        var desired = MeasureDesired(screenBottomDip - y - 4);
+        if (x + desired.Width > screenRightDip) x = Math.Max(0, screenRightDip - desired.Width);
         Left = x; Top = y;
-        FitHeight(screenBottomDip - y - 4);
         Materialize();
         Show();
         UpdateLayout();
@@ -264,17 +284,25 @@ public sealed class MenuPopup : Window
     /// </summary>
     public void ShowBeside(MenuPopup parent, Rect row, Rect screen)
     {
-        Left = -32000; Top = -32000; // measured off-screen first
-        FitHeight(screen.Height - 8); // within the screen, where it is then placed
-        Materialize(); // over its parent it fades in at once instead (Fades: a plate over another lens)
-        Show();
-        UpdateLayout();
-        double w = ActualWidth, h = ActualHeight;
+        var desired = MeasureDesired(screen.Height - 8);
+        double w = desired.Width, h = desired.Height;
         double x = parent.Left + parent.ActualWidth - Pad + 1; // over the parent's padding, by its rounded corner
         if (x + w > screen.Right) x = Math.Max(screen.Left, parent.Left - w + Pad - 1);
         double y = row.Top - Pad;
         if (y + h > screen.Bottom) y = Math.Max(screen.Top, screen.Bottom - h);
         Left = x; Top = y;
+        // No Materialize() here: overlapping the parent menu's lens leaves a 1-frame hole on the first frame.
+        Show();
+        UpdateLayout();
+        if (Math.Abs(ActualWidth - w) > 0.5 || Math.Abs(ActualHeight - h) > 0.5)
+        {
+            w = ActualWidth; h = ActualHeight;
+            x = parent.Left + parent.ActualWidth - Pad + 1;
+            if (x + w > screen.Right) x = Math.Max(screen.Left, parent.Left - w + Pad - 1);
+            y = row.Top - Pad;
+            if (y + h > screen.Bottom) y = Math.Max(screen.Top, screen.Bottom - h);
+            Left = x; Top = y;
+        }
     }
 
     /// <summary>

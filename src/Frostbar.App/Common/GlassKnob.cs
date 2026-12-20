@@ -14,8 +14,12 @@ public static class GlassKnob
     /// <summary>Liquid Glass is on and shows (the shell sets it at start; read at each press).</summary>
     public static Func<bool> Enabled { get; set; } = () => false;
 
+    static Func<bool> _animate = () => true;
+
+    static GlassKnob() => Frostbar.Platform.Dwm.PlateShadow.Animate = () => _animate() && !ReduceMotion.On;
+
     /// <summary>The shell's animations are on (for the knobs that are not told it when made).</summary>
-    public static Func<bool> Animate { get; set; } = () => true;
+    public static Func<bool> Animate { get => _animate; set => _animate = value; }
 
     public const double Grow = 1.35, Magnify = 1.5, PressMs = Motion.KnobPress, LetGoMs = Motion.KnobLetGo;
 
@@ -50,6 +54,7 @@ public static class GlassKnob
     static readonly Brush Fill = Frozen(new SolidColorBrush(Color.FromArgb(0x40, 255, 255, 255)));
     static readonly Brush Shade = Frozen(new SolidColorBrush(Color.FromArgb(0x30, 0, 0, 0)));
     static readonly Pen Rim = FrozenPen(new LinearGradientBrush(Color.FromArgb(0xF0, 255, 255, 255), Color.FromArgb(0x40, 255, 255, 255), 90), 1.6);
+    static readonly Pen ContactRim = FrozenPen(new SolidColorBrush(Color.FromArgb(0x28, 0, 0, 0)), 0.75);
 
     static Brush Frozen(Brush b) { b.Freeze(); return b; }
     static Pen FrozenPen(Brush b, double w) { b.Freeze(); var p = new Pen(b, w); p.Freeze(); return p; }
@@ -61,7 +66,7 @@ public static class GlassKnob
     /// </summary>
     public static void Draw(DrawingContext dc, Rect r, double p, Action<DrawingContext> under)
     {
-        if (p <= 0) return;
+        if (p <= 0 || r.Width <= 0 || r.Height <= 0) return;
         double radius = Math.Min(r.Width, r.Height) / 2;
         var centre = new Point(r.X + r.Width / 2, r.Y + r.Height / 2);
         dc.PushOpacity(p);
@@ -73,22 +78,29 @@ public static class GlassKnob
         dc.Pop();
         dc.Pop();
         dc.DrawRoundedRectangle(Fill, null, r, radius, radius);
-        var inner = new Rect(r.X + 0.8, r.Y + 0.8, Math.Max(0, r.Width - 1.6), Math.Max(0, r.Height - 1.6));
-        dc.DrawRoundedRectangle(null, Rim, inner, radius - 0.8, radius - 0.8);
+        if (r.Width > 1.6 && r.Height > 1.6)
+        {
+            var inner = new Rect(r.X + 0.8, r.Y + 0.8, r.Width - 1.6, r.Height - 1.6);
+            dc.DrawRoundedRectangle(null, Rim, inner, Math.Max(0, radius - 0.8), Math.Max(0, radius - 0.8));
+        }
+        var edge = new Rect(r.X + 0.375, r.Y + 0.375, Math.Max(0, r.Width - 0.75), Math.Max(0, r.Height - 0.75));
+        dc.DrawRoundedRectangle(null, ContactRim, edge, Math.Max(0, radius - 0.375), Math.Max(0, radius - 0.375));
         dc.Pop();
     }
 
     /// <summary>A round knob of radius <paramref name="radius"/> at <paramref name="centre"/>, grown by the press <paramref name="p"/>.</summary>
     public static Rect Round(Point centre, double radius, double p)
     {
-        double k = radius * (1 + (Grow - 1) * p);
+        double grow = _forced == null && p > 0 && ReduceMotion.Calms("glassKnob") ? 1.0 : Grow;
+        double k = radius * (1 + (grow - 1) * p);
         return new Rect(centre.X - k, centre.Y - k, 2 * k, 2 * k);
     }
 
     /// <summary>A switch's knob stretched sideways: 3.2 radii wide and 2.6 high when all the way in.</summary>
     public static Rect Pill(Point centre, double radius, double p)
     {
-        double w = radius * (2 + 1.2 * p), h = radius * (2 + 0.6 * p);
+        bool calm = _forced == null && p > 0 && ReduceMotion.Calms("glassKnob");
+        double w = calm ? radius * 2 : radius * (2 + 1.2 * p), h = calm ? radius * 2 : radius * (2 + 0.6 * p);
         return new Rect(centre.X - w / 2, centre.Y - h / 2, w, h);
     }
 

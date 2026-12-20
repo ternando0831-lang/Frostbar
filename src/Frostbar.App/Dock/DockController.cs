@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Windows;
 using System.Windows.Input;
+using System.Windows.Interop;
 using System.Windows.Threading;
 using Frostbar.App.Common;
 using Frostbar.App.Menus;
@@ -9,6 +10,7 @@ using Frostbar.Core.Dock;
 using Frostbar.Core.Localization;
 using Frostbar.Core.Menus;
 using Frostbar.Core.Settings;
+using Frostbar.Core.Wm;
 using Frostbar.Platform.Apps;
 using Frostbar.Platform.Icons;
 using Frostbar.Platform.Identity;
@@ -42,6 +44,10 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     readonly AppIdentity _identity;
     readonly ForegroundTracker _front;
     readonly WindowTracker _windows;
+    readonly Genie _genie;
+
+    /// <summary>Diagnostics: the genie's runs ("genie").</summary>
+    public object GenieState() => _genie.State();
     readonly IconService _icons;
     readonly RecycleBin _bin;
     readonly PopupMenuSession _menu;
@@ -101,7 +107,9 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         var d = settings.Dock;
         var took = Stopwatch.StartNew();
         long Lap() { long ms = took.ElapsedMilliseconds; took.Restart(); return ms; }
-        _windows = new WindowTracker(identity, ui) { MinimizeTarget = MinimizeTargetOf };
+        _windows = new WindowTracker(identity, ui) { MinimizeTarget = h => MinimizeTargetOf(h) };
+        _genie = new Genie(ui);
+        _genie.BusyChanged += on => { _genieBusy = on; if (!on) _lookAgain = true; };
         long tracker = Lap();
         _iconPx = IconPxFor(d, mon);
         _icons = new IconService(ui, _iconPx);
@@ -128,6 +136,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         s.ItemMoved += OnItemMoved;
         s.ItemDraggedOut += OnDraggedOut;
         s.FilesDropped += OnFilesDropped;
+        s.DraggingChanged += on => { _dragging = on; if (!on) _lookAgain = true; };
         long look = Lap();
 
         ImportTaskbarPinsOnce();
@@ -318,7 +327,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     const long RevealMs = 100, HideMs = 450;
     const string AutoHideJob = "dock-autohide";
     BackgroundTicker? _ticker;
-    volatile bool _autoHide, _fullScreen, _shown = true, _menuOpen;
+    volatile bool _autoHide, _fullScreen, _shown = true, _menuOpen, _dragging, _genieBusy;
     /// <summary>Something the ticker judges by changed without input (its menu closed): it looks once more.</summary>
     volatile bool _lookAgain;
     bool _watching;
@@ -451,9 +460,9 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         else
         {
             bool over = inSpan && inward <= _reach;
-            if (over || _menuOpen) _awaySince = -1;
+            if (over || _menuOpen || _dragging || _genieBusy) _awaySince = -1;
             else if (_awaySince < 0) _awaySince = now;
-            else if (now - _awaySince >= HideMs) { _awaySince = -1; _shown = false; _ui.BeginInvoke(() => { if (!_menu.IsOpen) SlideTo(hidden: true); else _shown = true; }); }
+            else if (now - _awaySince >= HideMs) { _awaySince = -1; _shown = false; _ui.BeginInvoke(() => { if (!_menu.IsOpen && !Window.Surface.Dragging && !_genie.Busy) SlideTo(hidden: true); else _shown = true; }); }
         }
         // Looks often while it matters (at the edge, or shown), rarely otherwise.
         bool fast = shown || inward <= 64;
@@ -464,19 +473,19 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     /// Where a window minimizes to and restores from: its app's icon in the Dock (pixels). Windows' own minimize and
     /// restore animations then shrink the window into the icon and grow it out of it (macOS's scale effect).
     /// </summary>
-    RECT? MinimizeTargetOf(IntPtr hwnd)
+    RECT? MinimizeTargetOf(IntPtr hwnd, bool fullSize = false)
     {
         long h = hwnd.ToInt64();
         Rect? inside = null;
         // Shown as its own picture: it comes back from there (stage 7-2).
         int own = IndexWhere(x => x.Kind == DockItemKind.MinimizedWindow && x.Windows.Any(w => w.Hwnd == h));
-        if (own >= 0) inside = Window.Surface.SlotRect(own);
+        if (own >= 0) inside = fullSize ? Window.Surface.SlotRectFull(own) : Window.Surface.SlotRect(own);
         else
             for (int i = 0; i < _items.Count; i++)
             {
                 if (_items[i].Kind != DockItemKind.App || _items[i].Windows.FirstOrDefault(w => w.Hwnd == h) is not { } w) continue;
                 // Being minimized into a picture: where that picture will stand once it is in the row, before the trash.
-                inside = ShowsAsPicture(w) ? Window.Surface.SlotRectIfAdded(MinimizedInsertAt) : Window.Surface.SlotRect(i);
+                inside = ShowsAsPicture(w) ? Window.Surface.SlotRectIfAdded(MinimizedInsertAt) : fullSize ? Window.Surface.SlotRectFull(i) : Window.Surface.SlotRect(i);
                 break;
             }
         if (inside is not { } at) return null;
@@ -852,13 +861,20 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     PinnedApp? Resolve(DockPin p, string prefix)
     {
         if (p.Kind == DockPin.SeparatorKind) return new PinnedApp(prefix + p.Id, "", _strings()["dock.separator"], "", Separator: true);
-        if (p.Kind == "appsFolder") return new PinnedApp(prefix + p.Id, p.Id, p.Name ?? _identity.DisplayName(p.Id, null), @"shell:AppsFolder\" + p.Id);
+        if (p.Kind == "appsFolder")
+        {
+            string normId = AppIds.NormalizeAppId(p.Id);
+            string? exePath = AppIds.ExePathOf(AppIdentity.ExpandKnownFolder(p.Id));
+            return new PinnedApp(prefix + p.Id, normId, p.Name ?? _identity.DisplayName(normId, exePath), @"shell:AppsFolder\" + p.Id, ExePath: exePath);
+        }
         if (!File.Exists(p.Id)) { Log.Debug($"dock: file missing: {Log.Redact(p.Id)}"); return null; }
         // The taskbar's own AppID for a shortcut (ADR-005), so the app's windows land on its pin: kept from the last
         // start while the file is unchanged (asking took about 6.5 ms a pin), asked again a while after start-up.
         long written = File.GetLastWriteTimeUtc(p.Id).Ticks;
-        string appId = _shortcutIds.Get(p.Id, written) ?? AskAppId(p.Id, written);
-        return new PinnedApp(prefix + p.Id, appId, p.Name ?? Path.GetFileNameWithoutExtension(p.Id), p.Id);
+        string rawAppId = _shortcutIds.Get(p.Id, written) ?? AskAppId(p.Id, written);
+        string appId = AppIds.NormalizeAppId(rawAppId);
+        string? exe = AppIds.ExePathOf(p.Id) ?? AppIds.ExePathOf(appId) ?? AppIds.ExePathOf(AppIdentity.ExpandKnownFolder(appId));
+        return new PinnedApp(prefix + p.Id, appId, p.Name ?? Path.GetFileNameWithoutExtension(p.Id), p.Id, ExePath: exe);
     }
 
     /// <summary>Explorer's resolver's AppID for a kept file (the path itself when it has none), kept for the next start.</summary>
@@ -880,7 +896,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         {
             if (windows.Any(w => string.Equals(w.AppId, gone.AppId, StringComparison.OrdinalIgnoreCase))) continue;
             if (PinFor(gone) is not { } app) continue;
-            if (_settings.Dock.Pins.Any(p => string.Equals(p.Id, app.Id, StringComparison.OrdinalIgnoreCase))) continue;
+            if (IsPinnedAlready(app, gone.AppId, ProgramOf(gone))) continue;
             DockModel.NoteRecent(_settings.Dock.Recent, app);
             changed = true;
         }
@@ -918,11 +934,30 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             : exe != null ? new DockPin { Kind = "path", Id = exe, Name = item.Name } : null;
     }
 
+    bool IsPinnedAlready(DockPin pin, string? appId, string? exePath)
+    {
+        if (_settings.Dock.Pins.Any(p => string.Equals(p.Id, pin.Id, StringComparison.OrdinalIgnoreCase))) return true;
+        if (!string.IsNullOrEmpty(appId)
+            && _items.Any(i => i.Kind == DockItemKind.App && i.Pinned && string.Equals(i.AppId, appId, StringComparison.OrdinalIgnoreCase)))
+            return true;
+        if (!AppIds.IsWebApp(appId) && !string.IsNullOrEmpty(exePath) && !AppIds.IsSharedHostExe(exePath))
+            return _items.Any(i => i.Kind == DockItemKind.App && i.Pinned && !AppIds.IsWebApp(i.AppId) && AppIds.SameProgram(ProgramOf(i), exePath));
+        return false;
+    }
+
+    static bool SameRunningProgram(string? appId, string? program, string? winAppId, string? winExe) =>
+        !string.IsNullOrEmpty(program)
+        && !AppIds.IsWebApp(appId)
+        && !AppIds.IsWebApp(winAppId)
+        && !AppIds.IsSharedHostExe(program)
+        && !AppIds.IsSharedHostExe(winExe)
+        && AppIds.SameProgram(winExe, program);
+
     void Pin(DockItem item)
     {
         if (PinFor(item) is not { } pin) return;
         // Already kept under another identity (an app that sets its own AppID): one pin per file.
-        if (_settings.Dock.Pins.Any(p => string.Equals(p.Id, pin.Id, StringComparison.OrdinalIgnoreCase))) return;
+        if (IsPinnedAlready(pin, item.AppId, ProgramOf(item))) return;
         _settings.Dock.Pins.Add(pin);
         Save();
         ResolvePins();
@@ -953,7 +988,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             if (PinFor(dragged) is not { } pin) return;
             // Already kept under another identity (as Pin): one pin per file. Two items with the same key mixed up their
             // presses, drags and bounces, and taking one off took both.
-            if (pins.Any(p => string.Equals(p.Id, pin.Id, StringComparison.OrdinalIgnoreCase))) return;
+            if (IsPinnedAlready(pin, dragged.AppId, ProgramOf(dragged))) return;
             pins.Insert(Math.Min(DockModel.PinIndexFor(pins, _items, position, null), pins.Count), pin);
             Log.Info($"dock: kept {dragged.Name} at place {position + 1}");
         }
@@ -1039,18 +1074,24 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         }
         var pins = _settings.Dock.Pins;
         int pinPosition = DockModel.KeptBefore(_items, -1, before);
+        int insertAt = Math.Min(DockModel.PinIndexFor(pins, _items, pinPosition, null), pins.Count);
         bool changed = false;
         foreach (var file in files.Where(f => Path.GetExtension(f).ToLowerInvariant() is ".exe" or ".lnk" && File.Exists(f)))
         {
-            if (pins.Any(p => string.Equals(p.Id, file, StringComparison.OrdinalIgnoreCase))) continue;
-            pins.Insert(Math.Min(DockModel.PinIndexFor(pins, _items, pinPosition, null), pins.Count), new DockPin { Kind = "path", Id = file, Name = Path.GetFileNameWithoutExtension(file) });
+            var pin = new DockPin { Kind = "path", Id = file, Name = Path.GetFileNameWithoutExtension(file) };
+            var (dropAppId, dropProgram) = IdentityOf(file, LaunchTargets.Kind(file, false));
+            if (IsPinnedAlready(pin, dropAppId, dropProgram)) continue;
+            pins.Insert(insertAt++, pin);
             Log.Info($"dock: kept {Path.GetFileName(file)} (dropped) at place {pinPosition + 1}");
             pinPosition++;
             changed = true;
+        }
+        if (changed)
+        {
+            Save();
             ResolvePins();
             Rebuild();
         }
-        if (changed) Save();
     }
 
     // ---- apps carried in from the app grid --------------------------------------------------------------------
@@ -1064,8 +1105,17 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     /// <summary>The kept item of an app (the grid names apps by their AppID), or -1.</summary>
     int KeptItemOf(string appId)
     {
+        string norm = AppIds.NormalizeAppId(appId);
         for (int i = 0; i < _items.Count; i++)
-            if (_items[i].Kind == DockItemKind.App && _items[i].Pinned && string.Equals(_items[i].AppId, appId, StringComparison.OrdinalIgnoreCase)) return i;
+            if (_items[i].Kind == DockItemKind.App && _items[i].Pinned && string.Equals(_items[i].AppId, norm, StringComparison.OrdinalIgnoreCase)) return i;
+        if (!AppIds.IsWebApp(norm))
+        {
+            string? program = IdentityOf(LaunchTargets.AppsFolder + appId, LaunchKind.AppsFolder).program;
+            if (!string.IsNullOrEmpty(program) && !AppIds.IsSharedHostExe(program))
+                for (int i = 0; i < _items.Count; i++)
+                    if (_items[i].Kind == DockItemKind.App && _items[i].Pinned && !AppIds.IsWebApp(_items[i].AppId) && AppIds.SameProgram(ProgramOf(_items[i]), program))
+                        return i;
+        }
         return -1;
     }
 
@@ -1145,7 +1195,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     /// <param name="bounce">False: watched as a launch (its window, its 10 s) without bouncing.</param>
     void Bounce(DockItem item, string? program, bool bounce = true)
     {
-        int ofProgram = program == null ? 0 : _windows.Windows.Count(w => LaunchMatch.SameFile(w.ExePath, program));
+        int ofProgram = program == null ? 0 : _windows.Windows.Count(w => SameRunningProgram(item.AppId, program, w.AppId, w.ExePath));
         _launching[item.AppId] = new LaunchUnderWay
         {
             Since = Environment.TickCount64, Windows = item.Windows.Count, Key = item.Key, Program = program, OfProgram = ofProgram,
@@ -1169,9 +1219,10 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     {
         if (_disposed) return; // a rebuild put off (a launch's end, a posted one) after the Dock was made again: its window is closed
         var s = _strings();
+        var before = _items;
         var windows = _windows.Windows.Select(w => new RunningWindow(w.Hwnd.ToInt64(), w.AppId, w.AppName, w.ExePath, w.Minimized, w.Elsewhere))
             .Where(w => MayListWindow?.Invoke(w) ?? true).ToList();
-        NoteQuits(_items, windows);
+        NoteQuits(before, windows);
         // Minimized windows as pictures of themselves before the trash, named by their titles (macOS with "Minimize
         // windows into application icon" off).
         IReadOnlyList<RunningWindow> minimized = _settings.Dock.MinimizeIntoIcon ? [] : DockModel.MinimizedInOrder(windows, _minimizedOrder, MayShowWindow);
@@ -1179,12 +1230,21 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         _items = DockModel.Build(_pins, windows, _front.Current?.AppId, _runningOrder, s["dock.appGrid"], s["dock.trash"],
             _settings.Dock.ShowRecent ? _recent : null, Folders(), [.. minimized.Select(w => (w, Native.Title(new IntPtr(w.Hwnd))))],
             [.. _starting.Values], _stayRecent);
+        if (WindowOpenedHere != null)
+        {
+            foreach (var item in _items)
+            {
+                if (item.Kind != DockItemKind.App || !item.RunningHere) continue;
+                var prev = before.FirstOrDefault(x => x.Kind == DockItemKind.App && string.Equals(x.AppId, item.AppId, StringComparison.OrdinalIgnoreCase));
+                if (prev == null || !prev.RunningHere) WindowOpenedHere(item.AppId);
+            }
+        }
 
         var front = _front.Current;
         foreach (var item in _items)
         {
             if (!_launching.TryGetValue(item.AppId, out var l)) continue;
-            if (item.Windows.Count > l.Windows || l.Program != null && windows.Count(w => LaunchMatch.SameFile(w.ExePath, l.Program)) > l.OfProgram)
+            if (item.Windows.Count > l.Windows || l.Program != null && windows.Count(w => SameRunningProgram(item.AppId, l.Program, w.AppId, w.ExePath)) > l.OfProgram)
             {
                 _launching.Remove(item.AppId);
                 if (!l.Landed) Window.Surface.StopBounce(item.Key);
@@ -1194,7 +1254,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             // soon as it showed a window bounced its full 10 s, and its item then went from under the next click
             // (2026-10-23, grid-launch: the click opened the stack beside it).
             if (!l.Landed && front != null && front.Hwnd != l.FrontBefore
-                && (string.Equals(front.AppId, item.AppId, StringComparison.OrdinalIgnoreCase) || l.Program != null && LaunchMatch.SameFile(front.ExePath, l.Program)))
+                && (string.Equals(front.AppId, item.AppId, StringComparison.OrdinalIgnoreCase) || SameRunningProgram(item.AppId, l.Program, front.AppId, front.ExePath)))
             {
                 l.Landed = true;
                 l.FrontWindow = front.Hwnd;
@@ -1389,7 +1449,15 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
                     case DockAction.Launch: Launch(item); break;
                     case DockAction.Activate: BringForward(new IntPtr(click.Hwnd)); break;
                     case DockAction.ActivateAll: WindowActions.BringAllToFront([.. click.Windows!.Select(h => new IntPtr(h))]); break; // all of this desktop's, in order (macOS)
-                    case DockAction.MinimizeAll: foreach (var w in DockModel.ToMinimize(item)) WindowActions.Minimize(new IntPtr(w.Hwnd)); break; // this desktop's
+                    case DockAction.MinimizeAll: // this desktop's; the first (the front one) into the Dock by the genie
+                        int k = 0;
+                        foreach (var w in DockModel.ToMinimize(item).ToList())
+                        {
+                            var hwnd = new IntPtr(w.Hwnd);
+                            if (_genie.IsHandling(hwnd)) continue;
+                            if (k++ > 0 || !MinimizeWithGenie(hwnd)) WindowActions.Minimize(hwnd);
+                        }
+                        break;
                 }
                 return;
         }
@@ -1408,32 +1476,125 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     /// </summary>
     void BringForward(IntPtr h)
     {
+        if (_genie.IsHandling(h)) return;
+        // A minimized window of this desktop pours out of its item (the genie, 2026-11-28); it is restored at the end.
+        if (Native.IsIconic(h) && _theme.Current.Animations && VirtualDesktops.DesktopOf(h) == null && MinimizeTargetOf(h, fullSize: true) is { } item
+            && _genie.Restore(h, item, Window.Edge, _mon, () => BringForwardNow(h), away =>
+            {
+                Window.Surface.Scene?.Pouring(h.ToInt64(), away);
+                Window.Surface.Redraw();
+            }, () => MinimizeTargetOf(h, fullSize: true)))
+            return;
+        BringForwardNow(h);
+    }
+
+    /// <summary>
+    /// Minimizes a shown window into its Dock item by the genie (2026-11-28): the Dock's click on the app in front, the
+    /// menu's Minimize. False when there is none for it (the caller minimizes as before).
+    /// </summary>
+    public bool MinimizeWithGenie(IntPtr h)
+    {
+        if (_genie.IsHandling(h)) return true;
+        if (Native.IsIconic(h) || !_theme.Current.Animations || VirtualDesktops.DesktopOf(h) != null || MinimizeTargetOf(h, fullSize: true) is not { } item) return false;
+        var running = _items.SelectMany(x => x.Windows).FirstOrDefault(w => w.Hwnd == h.ToInt64());
+        bool picture = running != null && ShowsAsPicture(running);
+        return _genie.Minimize(h, item, Window.Edge, _mon, () => WindowActions.Minimize(h), away =>
+        {
+            Window.Surface.Scene?.Pouring(h.ToInt64(), away);
+            Window.Surface.Redraw();
+        }, () => MinimizeTargetOf(h, fullSize: true), () => !picture || Window.Surface.Scene?.PictureShows(h.ToInt64()) != false);
+    }
+
+    /// <summary>Called before launching an app whose windows run only on another virtual desktop (arms space transition).</summary>
+    public Action<string>? BeforeCrossDesktopLaunch { get; set; }
+
+    /// <summary>Called when an app gains a window on the current virtual desktop (cancels an armed launch snapshot).</summary>
+    public Action<string>? WindowOpenedHere { get; set; }
+
+    /// <summary>Called before switching virtual desktops explicitly in <see cref="BringForwardNow"/> to hold and animate the departing screen.</summary>
+    public Func<Guid, Guid, Frostbar.Platform.Dwm.SpaceTransition.ExplicitSwitchHandle?>? BeginExplicitDesktopSwitch { get; set; }
+
+    void BringForwardNow(IntPtr h)
+    {
         var desktop = VirtualDesktops.DesktopOf(h);
-        if (!WindowActions.ForceForeground(h)) Log.Debug($"dock: window {h} did not come to the front (foreground {Native.GetForegroundWindow()})");
-        if (desktop is not { } d) return;
+        if (desktop is not { } d)
+        {
+            if (!WindowActions.ForceForeground(h)) Log.Debug($"dock: window {h} did not come to the front (foreground {Native.GetForegroundWindow()})");
+            return;
+        }
         if (Interlocked.Exchange(ref _switching, 1) == 1) { Log.Debug($"dock: window {h}: a desktop switch is under way"); return; }
+        Guid fromDesktop = VirtualDesktops.Current();
+        var transition = BeginExplicitDesktopSwitch?.Invoke(fromDesktop, d);
+        bool triedFront = !DesktopsInternal.Available;
+        if (triedFront && !WindowActions.ForceForeground(h)) Log.Debug($"dock: window {h} did not come to the front (foreground {Native.GetForegroundWindow()})");
         var sw = Stopwatch.StartNew();
         Task.Run(() =>
         {
             string how;
-            bool there = false;
+            bool there = false, usedKeys = false;
+            IReadOnlyList<Guid>? order = null;
             try
             {
-                while (sw.ElapsedMilliseconds < 600 && !(there = VirtualDesktops.Current() == d)) Thread.Sleep(15);
-                if (there) how = $"Windows went there in {sw.ElapsedMilliseconds} ms";
+                if (DesktopsInternal.Check() && DesktopsInternal.Switch(d))
+                {
+                    there = true;
+                    how = $"private manager took it there in {sw.ElapsedMilliseconds} ms";
+                    var regOrder = VirtualDesktops.Order();
+                    if (SpaceTransitionPlan.Direction(regOrder, fromDesktop, d) != 0) order = regOrder;
+                    else if (DesktopsInternal.Desktops() is { Count: > 0 } live) order = [.. live.Select(x => x.Id)];
+                }
                 else
                 {
-                    there = VirtualDesktops.SwitchTo(d);
-                    how = $"{(there ? "keys took it there" : "keys did not take it there")} in {sw.ElapsedMilliseconds} ms";
+                    // ForceForeground requires a thread with a message loop: run the fallback attempt on the UI thread.
+                    if (!triedFront && !_disposed && !_ui.HasShutdownStarted)
+                    {
+                        try { _ui.InvokeAsync(() => { if (!_disposed) WindowActions.ForceForeground(h); }).Task.Wait(200); }
+                        catch (Exception ex) when (ex is OperationCanceledException or AggregateException) { }
+                    }
+                    var wait = Stopwatch.StartNew();
+                    while (wait.ElapsedMilliseconds < 600 && !(there = VirtualDesktops.Current() == d)) Thread.Sleep(15);
+                    if (there) how = $"Windows went there in {sw.ElapsedMilliseconds} ms";
+                    else
+                    {
+                        // Win+Ctrl+Left/Right plays Windows' own slide animation: wait briefly for the overlay to clear on the UI thread first.
+                        if (transition != null && !_disposed && !_ui.HasShutdownStarted)
+                        {
+                            try { _ui.InvokeAsync(() => transition.Complete(switched: false, order: null), DispatcherPriority.Render).Task.Wait(150); }
+                            catch (Exception ex) when (ex is OperationCanceledException or AggregateException) { }
+                        }
+                        transition?.Complete(switched: false, order: null);
+                        usedKeys = true;
+                        there = VirtualDesktops.SwitchTo(d);
+                        how = $"{(there ? "keys took it there" : "keys did not take it there")} in {sw.ElapsedMilliseconds} ms";
+                    }
                 }
             }
             catch (Exception ex) { Log.Warn("dock: desktop switch", ex); how = "failed: " + ex.Message; }
-            _ui.BeginInvoke(() =>
+            if (_disposed || _ui.HasShutdownStarted)
             {
-                bool front = there && WindowActions.ForceForeground(h); // after the keys, the desktop's last window came forward
-                DesktopSwitches = (DesktopSwitches.count + 1, $"{how}, {(front ? "in front" : "not in front")}");
-                Log.Debug($"dock: window {h} on desktop {d}: {DesktopSwitches.last}");
+                transition?.Dispose();
                 Volatile.Write(ref _switching, 0);
+                return;
+            }
+            _ui.BeginInvoke(DispatcherPriority.Render, () =>
+            {
+                try
+                {
+                    if (_disposed) { transition?.Dispose(); return; }
+                    bool wasMinimized = there && Native.IsIconic(h);
+                    bool front = there && (Native.GetForegroundWindow() == h && !wasMinimized || WindowActions.ForceForeground(h));
+                    // Stamp QPC AFTER ForceForeground so the captured destination reflects the activated target window.
+                    long readyQpc = Frostbar.Platform.Dwm.SpaceTransition.NowQpcTicks();
+                    Func<bool>? waitUntilReady = wasMinimized ? () => !Native.IsWindow(h) || !Native.IsIconic(h) : null;
+                    transition?.Complete(switched: there && !usedKeys, order: order, switchCompletedQpcTicks: readyQpc, waitUntilReady: waitUntilReady);
+                    DesktopSwitches = (DesktopSwitches.count + 1, $"{how}, {(front ? "in front" : "not in front")}");
+                    Log.Debug($"dock: window {h} on desktop {d}: {DesktopSwitches.last}");
+                }
+                finally
+                {
+                    transition?.Dispose();
+                    Volatile.Write(ref _switching, 0);
+                }
             });
         });
     }
@@ -1454,16 +1615,36 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     public void Raise()
     {
         const uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
+        IntPtr shadow = ShadowBelow(Window.BackdropHandle);
         Native.SetWindowPos(Window.BackdropHandle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags);
+        if (shadow != IntPtr.Zero) Native.SetWindowPos(shadow, Window.BackdropHandle, 0, 0, 0, 0, flags);
         Native.SetWindowPos(Window.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags); // owned by the backdrop: above it
         // The window above the pair last: owned by the content window, it still stayed under the backdrop (dock-zorder).
         if (Window.AboveHandle != IntPtr.Zero) Native.SetWindowPos(Window.AboveHandle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags);
     }
 
+    /// <summary>Finds the Dock's shadow window (ShadowLayer: symmetrically enclosing the backdrop below it in z-order).</summary>
+    IntPtr ShadowBelow(IntPtr backdrop)
+    {
+        if (backdrop == IntPtr.Zero || !Native.GetWindowRect(backdrop, out var br)) return IntPtr.Zero;
+        uint me = (uint)Environment.ProcessId;
+        for (var h = Native.GetWindow(backdrop, 2 /*GW_HWNDNEXT*/); h != IntPtr.Zero; h = Native.GetWindow(h, 2 /*GW_HWNDNEXT*/))
+        {
+            if (Native.ProcessId(h) != me || h == Window.Handle || h == Window.AboveHandle || !Native.IsWindowVisible(h)) continue;
+            if (Native.ClassName(h) != "Frostbar.Composition") continue;
+            if (!Native.GetWindowRect(h, out var sr)) continue;
+            int m = br.Left - sr.Left;
+            if (m > 0 && m <= 128 && br.Top - sr.Top == m && sr.Right - br.Right == m && sr.Bottom - br.Bottom == m) return h;
+        }
+        return IntPtr.Zero;
+    }
+
     void Launch(DockItem item)
     {
-        string? target = item.LaunchTarget ?? item.Windows.FirstOrDefault()?.ExePath;
+        string? target = LaunchTargets.ResolveTarget(item.Pinned, item.AppId, _identity.IsCatalogEntry(item.AppId),
+            item.LaunchTarget, item.Windows.FirstOrDefault()?.ExePath);
         if (target == null) return;
+        if (item.Running && !item.RunningHere) BeforeCrossDesktopLaunch?.Invoke(item.AppId);
         CommandRunner.Launch(target);
         // Bounces while an app starts (macOS). A running app asked for a new window does not: one that keeps a single
         // instance (Discord, Obsidian, Settings) opened no window and bounced for the full 10 s (2026-10-12).
@@ -1527,7 +1708,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         var (index, by) = LaunchMatch.Find(_items, appId, program, ProgramOf);
         var item = index >= 0 ? _items[index] : null;
         var decision = LaunchPlan.Decide(item, kind, _settings.Dock.BounceOnLaunch);
-        LastLaunch = $"{source} {kind} by {by}: {(decision.BringForward ? "forward" : decision.AddItem ? "item" : decision.Bounce ? "bounce" : "nothing")}";
+        LastLaunch = $"{source} {kind} by {by}: {(decision.BringForward ? "forward" : decision.ArmCrossDesktop ? "arm-space" : decision.AddItem ? "item" : decision.Bounce ? "bounce" : "nothing")}";
         Log.Debug($"dock: launch from {source} of {Log.Redact(target)} ({kind}, AppID {appId ?? "?"}): {LastLaunch}");
         if (decision.BringForward && item != null)
         {
@@ -1538,6 +1719,12 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             else return false; // nothing of it here to bring (its windows on another desktop only): started as asked
             Forwarded++;
             return true;
+        }
+        if (decision.ArmCrossDesktop && item != null)
+        {
+            if (MayActOn != null && !MayActOn(item)) { Guarded++; return false; }
+            BeforeCrossDesktopLaunch?.Invoke(item.AppId);
+            return false;
         }
         if (!decision.Bounce && !decision.AddItem) return false;
         string id = item?.AppId ?? appId ?? program ?? target;
@@ -1566,9 +1753,11 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         {
             case LaunchKind.AppsFolder:
             {
-                string? id = LaunchTargets.AppsFolderId(target);
+                string? rawId = LaunchTargets.AppsFolderId(target);
+                string? id = rawId != null ? AppIds.NormalizeAppId(rawId) : null;
                 if (_launchIds.TryGetValue(target, out var known)) return (id, known.program);
-                string? program = ShellApi.LinkTarget(target);
+                string? expanded = rawId != null ? AppIdentity.ExpandKnownFolder(rawId) : null;
+                string? program = AppIds.ExePathOf(expanded) ?? ShellApi.LinkTarget(target);
                 _launchIds[target] = (0, id, program);
                 return (id, program);
             }
@@ -1577,7 +1766,8 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
                 long written = File.Exists(target) ? File.GetLastWriteTimeUtc(target).Ticks : 0;
                 if (_launchIds.TryGetValue(target, out var known) && known.written == written) return (known.appId, known.program);
                 string? program = kind == LaunchKind.Shortcut ? OpenWith.Resolve(target)?.path : target;
-                string? appId = _shortcutIds.Get(target, written) ?? _identity.AppIdForShortcut(target);
+                string? rawAppId = _shortcutIds.Get(target, written) ?? _identity.AppIdForShortcut(target);
+                string? appId = rawAppId != null ? AppIds.NormalizeAppId(rawAppId) : null;
                 _launchIds[target] = (written, appId, program);
                 return (appId, program);
             }
@@ -1591,7 +1781,8 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         if (item.Windows.FirstOrDefault()?.ExePath is { } exe) return exe;
         if (item.LaunchTarget is not { } t) return null;
         var kind = LaunchTargets.Kind(t, false);
-        return kind is LaunchKind.Shortcut or LaunchKind.AppsFolder or LaunchKind.Program ? IdentityOf(t, kind).program : null;
+        if (kind == LaunchKind.Program) return t;
+        return kind is LaunchKind.Shortcut or LaunchKind.AppsFolder ? IdentityOf(t, kind).program : null;
     }
 
     string NameFor(string appId, string? program, string target)
@@ -1610,7 +1801,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         foreach (var (id, app) in _starting.ToList())
         {
             if (windows.Any(w => string.Equals(w.AppId, id, StringComparison.OrdinalIgnoreCase))) { _starting.Remove(id); continue; }
-            if (app.LaunchTarget is { } program && windows.Any(w => LaunchMatch.SameFile(w.ExePath, program)))
+            if (app.LaunchTarget is { } program && windows.Any(w => SameRunningProgram(id, program, w.AppId, w.ExePath)))
             {
                 Mismatched++;
                 Log.Debug($"dock: {Log.Redact(program)} came with another AppID than {id}: its starting item goes");
@@ -1632,8 +1823,8 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
 
     DockItem? ItemOf(IntPtr hwnd)
     {
-        var w = _windows.Windows.FirstOrDefault(x => x.Hwnd == hwnd);
-        return w == null ? null : _items.FirstOrDefault(i => i.Kind == DockItemKind.App && string.Equals(i.AppId, w.AppId, StringComparison.OrdinalIgnoreCase));
+        long h = hwnd.ToInt64();
+        return _items.FirstOrDefault(i => i.Kind == DockItemKind.App && i.Windows.Any(w => w.Hwnd == h));
     }
 
     void OnFlashing(IntPtr hwnd)
@@ -1683,7 +1874,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             foreach (var w in item.Windows.Take(12))
             {
                 string title = Native.Title(new IntPtr(w.Hwnd));
-                entries.Add(new MenuItem("win:" + w.Hwnd, string.IsNullOrWhiteSpace(title) ? item.Name : title, null, none, Checked: new IntPtr(w.Hwnd) == front));
+                entries.Add(new MenuItem("win:" + w.Hwnd, string.IsNullOrWhiteSpace(title) ? item.Name : title, null, none, Checked: !w.Elsewhere && new IntPtr(w.Hwnd) == front));
             }
             if (entries.Count > 0) entries.Add(MenuItem.Separator);
             // The overview shows this desktop's windows that are not minimized: with none it said "no windows to show".
@@ -1739,7 +1930,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
             case "open-grid": ToggleAppGrid(); break;
             case "open-folder": if (item.LaunchTarget != null) FileManager.OpenFolder(item.LaunchTarget); break;
             case "remove-folder": RemoveFolder(item); break;
-            case "all-windows": ShowAllWindows?.Invoke(item.AppId); break;
+            case "all-windows": ShowAllWindows?.Invoke(item.Windows.FirstOrDefault()?.AppId ?? item.AppId); break;
             case "new": Launch(item); break;
             case "pin": Pin(item); break;
             case "unpin": Unpin(item); break;
@@ -1779,8 +1970,21 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
     /// <summary>The search's "Empty Trash" action (stage 6-1): asked first, as from the Dock's menu.</summary>
     public void AskEmptyTrash()
     {
-        if (EmptyTrashQuestion != null) { EmptyTrashQuestion.Activate(); return; }
+        if (EmptyTrashQuestion != null)
+        {
+            VirtualDesktops.MoveOwnWindowToCurrent(new WindowInteropHelper(EmptyTrashQuestion).Handle);
+            EmptyTrashQuestion.ShowInFront();
+            return;
+        }
         ConfirmEmptyTrash();
+    }
+
+    /// <summary>The virtual desktop changed: close any open Dock menu and refresh which windows belong to this desktop.</summary>
+    public void OnDesktopChanged()
+    {
+        if (_disposed) return;
+        _menu.Close();
+        _windows.Rebuild();
     }
 
     /// <summary>A window to the front from the search's windows (stage 6-1), going to its desktop as the Dock's click does.</summary>
@@ -1829,6 +2033,7 @@ public sealed class DockController : IDisposable, AppGrid.IAppShelf
         _slideClock?.Dispose();
         _menu.Dispose(); // its click shields too (they stayed, hidden, with this Dock behind them)
         _launchTimeout.Stop();
+        _genie.Dispose();
         _windows.Dispose();
         _icons.Dispose();
         _bin.Dispose();

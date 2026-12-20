@@ -2,6 +2,7 @@ using System.IO;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Frostbar.Core.Concurrency;
 using Frostbar.Core.MenuBar;
 using Frostbar.Platform.Infrastructure;
 using Frostbar.Platform.Shell;
@@ -19,8 +20,9 @@ public sealed class BarWallpaper
     const string Job = "bar-wallpaper";
     readonly Dispatcher _ui;
     readonly Func<(int W, int H, int BarH)> _screen;
-    string _seen = "";
-    int _reading;
+    readonly LatestValueWorker<bool> _worker;
+    string _seen = ""; // touched only inside _worker's serialized loop
+    int _readGen;
 
     /// <summary>The picture's brightness under the bar (0–1; null: not read yet), and whether the bar's words are dark over it.</summary>
     public double? Luma { get; private set; }
@@ -36,46 +38,44 @@ public sealed class BarWallpaper
     {
         _ui = ui;
         _screen = screen;
+        _worker = new LatestValueWorker<bool>(_ => CheckCore(), failed: ex => Log.Debug("bar wallpaper: not read: " + ex.Message));
     }
 
     public void Watch(BackgroundTicker ticker)
     {
-        ticker.Add(Job, TimeSpan.FromSeconds(5), Check);
-        Task.Run(Check);
+        ticker.Add(Job, TimeSpan.FromSeconds(5), CheckNow);
+        CheckNow();
     }
 
     public void Unwatch(BackgroundTicker ticker) => ticker.Remove(Job);
 
-    void Check()
+    /// <summary>Checks immediately off the UI thread (coalesced if a read is already running, never dropped).</summary>
+    public void CheckNow()
     {
-        try
-        {
-            var info = Wallpapers.For(VirtualDesktops.Current(), current: true);
-            var screen = _screen();
-            long stamp = info.Path != null && File.Exists(info.Path) ? File.GetLastWriteTimeUtc(info.Path).Ticks : 0;
-            string key = $"{info.Path}|{stamp}|{info.Fit}|{info.R},{info.G},{info.B}|{screen}";
-            if (key == _seen || Interlocked.Exchange(ref _reading, 1) == 1) return;
-            _seen = key;
-            Task.Run(() =>
-            {
-                try
-                {
-                    double luma = Read(info, screen.W, screen.H, screen.BarH);
-                    _ui.BeginInvoke(() => Take(luma));
-                }
-                catch (Exception ex) { Log.Debug("bar wallpaper: not read: " + ex.Message); }
-                finally { Volatile.Write(ref _reading, 0); }
-            });
-        }
-        catch (Exception ex) { Log.Debug("bar wallpaper: " + ex.Message); }
+        if (!_spec) _worker.Set(true);
     }
 
-    bool _spec;
+    void CheckCore()
+    {
+        if (_spec) return;
+        var info = Wallpapers.For(VirtualDesktops.Current(), current: true);
+        var screen = _screen();
+        long stamp = info.Path != null && File.Exists(info.Path) ? File.GetLastWriteTimeUtc(info.Path).Ticks : 0;
+        string key = $"{info.Path}|{stamp}|{info.Fit}|{info.R},{info.G},{info.B}|{screen}";
+        if (key == _seen) return;
+        double luma = Read(info, screen.W, screen.H, screen.BarH);
+        _seen = key; // committed only after Read succeeds so transient errors retry
+        int gen = Interlocked.Increment(ref _readGen);
+        _ui.BeginInvoke(() => Take(luma, gen));
+    }
+
+    volatile bool _spec;
 
     /// <summary>A spec's shell: the user's wallpaper is not read; the bar keeps the appearance until the spec gives a brightness.</summary>
     public void ForSpec(BackgroundTicker ticker)
     {
         _spec = true;
+        Interlocked.Increment(ref _readGen);
         Unwatch(ticker);
     }
 
@@ -83,15 +83,16 @@ public sealed class BarWallpaper
     public void SetForSpec(double? luma)
     {
         _spec = true;
+        Interlocked.Increment(ref _readGen);
         if (luma is double l) { Take(l, spec: true); return; }
         Luma = null;
         DarkWords = false;
         Changed?.Invoke();
     }
 
-    void Take(double luma, bool spec = false)
+    void Take(double luma, int gen = 0, bool spec = false)
     {
-        if (_spec && !spec) return; // a read begun before the spec took over
+        if (!spec && (_spec || gen != Volatile.Read(ref _readGen))) return; // superseded by a newer read or spec takeover
         Reads++;
         bool first = Luma == null;
         Luma = luma;

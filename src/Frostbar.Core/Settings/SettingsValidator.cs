@@ -69,8 +69,9 @@ public static class SettingsValidator
         {
             if (!string.IsNullOrWhiteSpace(key) && TrayPlaces.Names.Contains(place)) continue;
             s.MenuBar.TrayIcons.Remove(key);
-            fixes.Add($"menuBar.trayIcons.{key} '{place}' dropped (the icon goes on the bar)");
+            fixes.Add($"menuBar.trayIcons.{key} '{place}' dropped (the icon goes where every icon goes)");
         }
+        s.MenuBar.TrayIconsDefault = OneOf(s.MenuBar.TrayIconsDefault, TrayPlaces.Names, "bar", "menuBar.trayIconsDefault", fixes);
         // The status items shown and their order (stage 5-1): known ones, each once; none listed is the first order.
         var items = MenuBarItems.Clean(s.MenuBar.Items);
         if (s.MenuBar.Items == null || !items.SequenceEqual(s.MenuBar.Items)) { fixes.Add($"menuBar.items -> {string.Join(",", items)}"); s.MenuBar.Items = items; }

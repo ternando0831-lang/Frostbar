@@ -20,8 +20,9 @@ public sealed partial class SettingsWindow
     /// <summary>Whether a change waits to be kept (diagnostics; and no second change starts meanwhile).</summary>
     public static bool AskingToKeep => _keepDialog != null;
     static DialogWindow? _keepDialog;
+    static bool _changingDisplay;
     string? _displayDevice; // the display the page shows when there are several (its GDI name)
-    Action? _brightnessFollow; // the brightness slider shown follows the service (one at a time)
+    Action? _brightnessFollow; // unsubscribes the brightness slider shown (one at a time)
 
     void DisplayPage()
     {
@@ -41,6 +42,8 @@ public sealed partial class SettingsWindow
 
     void FillDisplays(StackPanel body, IReadOnlyList<DisplayInfo> all, TextBlock failure, Action read)
     {
+        _brightnessFollow?.Invoke();
+        _brightnessFollow = null;
         body.Children.Clear();
         ForgetControls("display.");
         if (all.Count == 0) { body.Children.Add(Note(_s["disp.none"])); return; }
@@ -115,12 +118,12 @@ public sealed partial class SettingsWindow
             var group = Group(SliderRow(_s["disp.brightness"], slider, _s["disp.dim"], _s["disp.bright"]));
             group.Visibility = b.Available ? Visibility.Visible : Visibility.Collapsed;
             Action follow = () => { group.Visibility = b.Available ? Visibility.Visible : Visibility.Collapsed; if (!slider.IsMouseCaptured) slider.Glide(b.Level, _t.Animations); };
-            // The slider shown now only: each fill (each read, each change of the displays) added one more, each moving a
-            // slider no longer shown, until the page was left.
-            if (_brightnessFollow != null) b.Changed -= _brightnessFollow;
-            _brightnessFollow = follow;
+            Action detach = () => b.Changed -= follow;
+            // The slider shown now only: each fill (each read, each change of the displays, or switching to an external
+            // display) detaches the previous handler first.
+            _brightnessFollow = detach;
             b.Changed += follow;
-            OnLeave(() => { b.Changed -= follow; if (_brightnessFollow == follow) _brightnessFollow = null; });
+            OnLeave(() => { detach(); if (_brightnessFollow == detach) _brightnessFollow = null; });
             body.Children.Add(group);
         }
 
@@ -156,7 +159,8 @@ public sealed partial class SettingsWindow
     /// </summary>
     void ChangeDisplay(Func<string?> change, Func<string?> putBack, TextBlock failure, Action read)
     {
-        if (_indexing || _keepDialog != null) return;
+        if (_indexing || _changingDisplay || _keepDialog != null) return;
+        _changingDisplay = true;
         failure.Visibility = Visibility.Collapsed;
         int page = _shown;
         // The page is read again and the failure written only while it is still the one shown; the question is asked
@@ -165,18 +169,33 @@ public sealed partial class SettingsWindow
         void Again() { if (page == _shown) read(); }
         Task.Run(change).ContinueWith(async t =>
         {
-            string? why = t.Exception?.InnerException?.Message ?? t.Result;
-            if (why != null) { Failed(why); Again(); return; }
-            await Task.Delay(500);
-            Again();
-            _keepDialog = Dialogs.KeepDisplay(_t, _s, KeepSeconds,
-                putBack: () =>
-                {
-                    _keepDialog = null;
-                    Task.Run(putBack).ContinueWith(back => { if ((back.Exception?.InnerException?.Message ?? back.Result) is { } no) Failed(no); Again(); },
-                        TaskScheduler.FromCurrentSynchronizationContext());
-                },
-                kept: () => { _keepDialog = null; Again(); });
+            bool handedOff = false;
+            try
+            {
+                string? why = t.IsFaulted ? (t.Exception?.InnerException?.Message ?? t.Exception?.Message ?? "error") : t.Result;
+                if (why != null) { Failed(why); Again(); return; }
+                await Task.Delay(500);
+                Again();
+                _keepDialog = Dialogs.KeepDisplay(_t, _s, KeepSeconds,
+                    putBack: () =>
+                    {
+                        _keepDialog = null;
+                        _changingDisplay = true;
+                        Task.Run(putBack).ContinueWith(back =>
+                        {
+                            try
+                            {
+                                string? no = back.IsFaulted ? (back.Exception?.InnerException?.Message ?? back.Exception?.Message ?? "error") : back.Result;
+                                if (no != null) Failed(no);
+                                Again();
+                            }
+                            finally { _changingDisplay = false; }
+                        }, TaskScheduler.FromCurrentSynchronizationContext());
+                    },
+                    kept: () => { _keepDialog = null; _changingDisplay = false; Again(); });
+                handedOff = true;
+            }
+            finally { if (!handedOff) _changingDisplay = false; }
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 }

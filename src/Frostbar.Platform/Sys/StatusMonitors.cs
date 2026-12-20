@@ -57,6 +57,7 @@ public sealed class NetworkMonitor : IDisposable
 {
     readonly Dispatcher _ui;
     readonly NetworkStatusChangedEventHandler _onStatus;
+    bool _disposed;
     public NetKind Kind { get; private set; }
     public string Name { get; private set; } = "";
     public int Bars { get; private set; }
@@ -71,32 +72,19 @@ public sealed class NetworkMonitor : IDisposable
     /// </summary>
     public static string? SpecName { get; set; }
 
-    /// <summary>Start-up warm-up, any thread: the same reads as the first <see cref="Refresh"/>, their answers dropped.</summary>
+    sealed record WarmSnapshot(NetKind Kind, string Name, int Bars, bool Internet, long At);
+    static WarmSnapshot? _warm;
+
+    /// <summary>Start-up warm-up, any thread: reads the current profile once and caches it briefly for the first <see cref="NetworkMonitor"/>.</summary>
     public static void WarmUp()
     {
-        try
-        {
-            var p = NetworkInformation.GetInternetConnectionProfile();
-            if (p != null) { _ = p.GetSignalBars(); _ = p.GetNetworkConnectivityLevel(); }
-        }
-        catch (Exception) { }
+        if (TryReadProfile(out var kind, out var name, out var bars, out var internet))
+            Interlocked.Exchange(ref _warm, new WarmSnapshot(kind, name, bars, internet, Environment.TickCount64));
     }
 
-    public NetworkMonitor(Dispatcher ui)
+    static bool TryReadProfile(out NetKind kind, out string name, out int bars, out bool internet)
     {
-        _ui = ui;
-        _onStatus = _ => { Stats.Inc("network.event"); _ui.BeginInvoke(Refresh); };
-        NetworkInformation.NetworkStatusChanged += _onStatus;
-        Refresh();
-    }
-
-    /// <summary>The event is Windows' (static): a menu bar made again must not leave this listening.</summary>
-    public void Dispose() => NetworkInformation.NetworkStatusChanged -= _onStatus;
-
-    public void Refresh()
-    {
-        Stats.Inc("network.refresh");
-        NetKind kind = NetKind.None; string name = ""; int bars = 0; bool internet = false;
+        kind = NetKind.None; name = ""; bars = 0; internet = false;
         try
         {
             var p = NetworkInformation.GetInternetConnectionProfile();
@@ -107,8 +95,38 @@ public sealed class NetworkMonitor : IDisposable
                 bars = p.GetSignalBars() ?? (kind == NetKind.Wifi ? 3 : 0);
                 internet = p.GetNetworkConnectivityLevel() == NetworkConnectivityLevel.InternetAccess;
             }
+            return true;
         }
-        catch (Exception) { }
+        catch (Exception) { return false; }
+    }
+
+    public NetworkMonitor(Dispatcher ui)
+    {
+        _ui = ui;
+        _onStatus = _ => { Stats.Inc("network.event"); _ui.BeginInvoke(Refresh); };
+        NetworkInformation.NetworkStatusChanged += _onStatus;
+        var warm = Interlocked.Exchange(ref _warm, null);
+        if (warm != null && Environment.TickCount64 - warm.At < 5_000)
+        {
+            (Kind, Name, Bars, Internet) = (warm.Kind, SpecName ?? warm.Name, warm.Bars, warm.Internet);
+            // Verify once on idle in case connectivity changed between WarmUp() and subscribing NetworkStatusChanged.
+            _ui.BeginInvoke(DispatcherPriority.ApplicationIdle, () => { if (!_disposed) Refresh(); });
+        }
+        else Refresh();
+    }
+
+    /// <summary>The event is Windows' (static): a menu bar made again must not leave this listening.</summary>
+    public void Dispose()
+    {
+        _disposed = true;
+        NetworkInformation.NetworkStatusChanged -= _onStatus;
+    }
+
+    public void Refresh()
+    {
+        if (_disposed) return;
+        Stats.Inc("network.refresh");
+        TryReadProfile(out var kind, out var name, out var bars, out var internet);
         if (kind == Kind && name == Name && bars == Bars && internet == Internet) return;
         (Kind, Name, Bars, Internet) = (kind, name, bars, internet);
         Changed?.Invoke();

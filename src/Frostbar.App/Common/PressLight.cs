@@ -62,6 +62,17 @@ public static class PressLight
     static void Start(Border part, Point at, double? hold)
     {
         if (AdornerLayer.GetAdornerLayer(part) is not { } layer) return;
+        if (layer.GetAdorners(part) is { } existing)
+        {
+            foreach (var a in existing)
+            {
+                if (a is not Light old) continue;
+                Tween.Stop(old, Light.ProgressProperty);
+                layer.Remove(old);
+                if (old.Counted) { old.Counted = false; Spreading--; }
+                if (ReferenceEquals(old, _held)) { _held = null; _heldLayer = null; }
+            }
+        }
         var light = new Light(part, at);
         layer.Add(light);
         Started++;
@@ -72,8 +83,13 @@ public static class PressLight
             _heldLayer = layer;
             return;
         }
+        light.Counted = true;
         Spreading++;
-        Tween.To(light, Light.ProgressProperty, 1, SpreadMs + FadeMs, Tween.Linear, () => { layer.Remove(light); Spreading--; });
+        Tween.To(light, Light.ProgressProperty, 1, SpreadMs + FadeMs, Tween.Linear, () =>
+        {
+            layer.Remove(light);
+            if (light.Counted) { light.Counted = false; Spreading--; }
+        });
     }
 
     /// <summary>
@@ -171,6 +187,7 @@ public static class PressLight
             new FrameworkPropertyMetadata(0.0, FrameworkPropertyMetadataOptions.AffectsRender));
 
         public double Progress { get => (double)GetValue(ProgressProperty); set => SetValue(ProgressProperty, value); }
+        internal bool Counted;
 
         readonly Border _part;
         readonly Point _at;

@@ -46,7 +46,8 @@ public sealed class SearchController : IDisposable
     public IClipboardHistory? ClipboardHistory { get; set; }
     ClipboardState _clipboardState = ClipboardState.Unavailable;
     IReadOnlyList<ClipboardItem> _clipboardItems = [];
-    bool _clipboardRead, _clipboardReading;
+    bool _clipboardRead, _resetting;
+    int _clipboardGen, _clipboardReadingGen = -1;
     List<SearchResult> _clipboardResults = new();
     /// <summary>Diagnostics: the history's reads.</summary>
     public int ClipboardReads { get; private set; }
@@ -64,7 +65,7 @@ public sealed class SearchController : IDisposable
     List<App> _apps = new();
     SearchWindow? _window;
     IntPtr _previous;
-    bool _closing;
+    bool _closing, _opening;
     int _query;
     string _text = "";
     SearchResult? _calculation, _web;
@@ -129,7 +130,7 @@ public sealed class SearchController : IDisposable
         _strings = strings;
         _ui = ui;
         // Icons arrive one by one: show them together, 60 ms after the last.
-        _iconsLoaded = new DispatcherTimer(TimeSpan.FromMilliseconds(60), DispatcherPriority.Background, (_, _) => { _iconsLoaded!.Stop(); Render(); }, ui);
+        _iconsLoaded = new DispatcherTimer(TimeSpan.FromMilliseconds(60), DispatcherPriority.Background, (_, _) => { _iconsLoaded!.Stop(); if (!IsOpen) return; Render(); }, ui);
         _icons = Icons(scale);
     }
 
@@ -170,12 +171,13 @@ public sealed class SearchController : IDisposable
     SearchWindow Create()
     {
         var t = _theme.Current;
+        ShellStyles.EnsureInstalled(t);
         var w = new SearchWindow(t, Material(t), _strings()["search.placeholder"], FilterName, Offered, _strings()["search.dictation"]);
         w.QueryChanged += OnQuery;
         w.FilterChanged += OnQuery; // the same text answered again under the filter
         w.Chosen += Choose;
         w.Dismissed += () => Close(restore: true);
-        w.Deactivated += (_, _) => { if (!_closing) Close(restore: false); }; // clicked elsewhere: that app keeps it
+        w.Deactivated += (_, _) => { if (!_closing && !_opening && Native.GetForegroundWindow() != w.Handle) Close(restore: false); }; // clicked elsewhere: that app keeps it
         return w;
     }
 
@@ -190,9 +192,18 @@ public sealed class SearchController : IDisposable
     /// </summary>
     public void Rescaled(double scale)
     {
-        if (IsOpen) Close(restore: false);
-        _window?.Close();
-        _window = null;
+        _iconsLoaded.Stop();
+        _query++;
+        _clipboardGen++;
+        _fade++;
+        _closing = false;
+        if (_window != null)
+        {
+            _window.ResetComposing();
+            _window.ResetFade();
+            _window.Close();
+            _window = null;
+        }
         // The icons too: read at the start's scale, they were blurred at a larger one (and larger than needed at a smaller).
         _icons.Dispose();
         _icons = Icons(scale);
@@ -217,29 +228,55 @@ public sealed class SearchController : IDisposable
         var sw = Stopwatch.StartNew();
         int queued = pressTime != 0 ? Math.Max(0, Environment.TickCount - pressTime) : 0;
         if (_closing) { _fade++; _closing = false; } // asked again while fading out: it comes back
+        _clipboardGen++;
         _clipboardRead = false; // copied since: read again when the Clipboard filter is turned on
         ReadVaults();
         // The notes' bodies: read on their own thread at the first opening, and when the vaults change.
         (_notes ??= new NoteSearch()).Load(_vaults.Select(v => v.Path));
         _available = ActionsAvailable?.Invoke() ?? (_ => true);
         var w = _window ??= Create();
-        w.ResetFade();
         var fg = Native.GetForegroundWindow();
-        if (fg != w.Handle) _previous = fg;
+        if (fg != w.Handle) _previous = VirtualDesktops.CanRestoreFocus(fg) ? fg : IntPtr.Zero;
         var mon = Monitors.Of(_previous) ?? Monitors.Primary();
         double s = mon.Scale;
         var wa = mon.Work;
         w.Left = Math.Round((wa.Left / s + (wa.Width / s - SearchWindow.PanelWidth) / 2));
         w.Top = Math.Round(wa.Top / s + wa.Height / s * 0.1); // Apple's capsule stands just under the bar (0.2 of the way down before)
-        w.SetFilter(SearchFilter.None); // each opening starts with every kind (the field starts empty too)
-        w.Field.Clear();
+        // Clear text before resetting the filter, without firing intermediate queries for the previous session's text or filter.
+        _resetting = true;
+        try
+        {
+            w.ResetComposing();
+            w.Field.Clear();
+            w.SetFilter(SearchFilter.None); // each opening starts with every kind (the field starts empty too)
+        }
+        finally { _resetting = false; }
+        _text = "";
+        _listing = false;
+        _calculation = _web = null;
+        _appResults = new();
+        _windowResults = new();
+        _actionResults = new();
+        _settingResults = new();
+        _fileResults = new();
+        _recentResults = new();
+        _noteNames = new();
+        _bodyResults = new();
+        _clipboardResults = new();
         Show([]);
-        w.FadeIn(_theme.Current.Animations ? Fades.PanelInMs : 0); // before it shows (Fades.FadeIn)
-        w.Show();
-        w.Activate();
-        if (Native.GetForegroundWindow() != w.Handle) WindowActions.ForceForeground(w.Handle);
-        w.Field.Focus();
-        Keyboard.Focus(w.Field);
+        w.PrepareEmptyCapsule();
+        _opening = true;
+        try
+        {
+            double fadeMs = _theme.Current.Animations ? Fades.PanelInMs : 0;
+            w.FadeIn(fadeMs); // before it shows (Fades.FadeIn)
+            w.Show();
+            w.Activate();
+            if (Native.GetForegroundWindow() != w.Handle) WindowActions.ForceForeground(w.Handle);
+            w.Field.Focus();
+            Keyboard.Focus(w.Field);
+        }
+        finally { _opening = false; }
         LastOpenMs = -1;
         if (pressTime != 0)
         {
@@ -262,17 +299,35 @@ public sealed class SearchController : IDisposable
     {
         if (_window == null || !_window.IsVisible || _closing) return;
         _closing = true;
+        _iconsLoaded.Stop();
         _query++; // answers still on their way are for a closed panel
-        if (restore && _previous != IntPtr.Zero && Native.IsWindow(_previous)) WindowActions.ForceForeground(_previous);
+        _clipboardGen++;
+        _window.ResetComposing();
+        if (restore && VirtualDesktops.CanRestoreFocus(_previous)) WindowActions.ForceForeground(_previous);
         int fade = ++_fade;
         var w = _window;
         w.FadeOut(_theme.Current.Animations ? Fades.PanelOutMs : 0, () =>
         {
             if (fade != _fade) return; // opened again meanwhile
             w.Hide();
-            w.ResetFade();
+            w.FinishHiddenFade();
             _closing = false;
         });
+    }
+
+    /// <summary>Hides the search panel immediately without waiting for its fade-out (e.g. when switching virtual desktops). Returns true if it was visible or closing.</summary>
+    public bool CloseImmediately()
+    {
+        if (_window == null || (!_window.IsVisible && !_closing)) return false;
+        _iconsLoaded.Stop();
+        _query++;
+        _clipboardGen++;
+        ++_fade;
+        _window.ResetComposing();
+        _window.Hide();
+        _window.FinishHiddenFade();
+        _closing = false;
+        return true;
     }
 
     /// <summary>Diagnostics: a filter on or off, as Ctrl+1…4 does.</summary>
@@ -284,7 +339,7 @@ public sealed class SearchController : IDisposable
 
     void OnQuery()
     {
-        if (_window == null) return;
+        if (_window == null || _resetting) return;
         _since.Restart();
         _text = _window.Field.Text;
         int id = ++_query;
@@ -344,18 +399,28 @@ public sealed class SearchController : IDisposable
 
     async Task ReadClipboard()
     {
-        if (_clipboardReading || ClipboardHistory is not { } history) return;
-        _clipboardReading = true;
+        int gen = _clipboardGen;
+        if (_clipboardReadingGen == gen || ClipboardHistory is not { } history) return;
+        _clipboardReadingGen = gen;
         try
         {
             var (state, items) = await history.ReadAsync();
+            if (gen != _clipboardGen) return;
             _clipboardState = state;
             _clipboardItems = items;
             _clipboardRead = true;
             ClipboardReads++;
             Log.Debug($"search: the clipboard history {state}, {items.Count} item(s)");
         }
-        finally { _clipboardReading = false; }
+        catch (Exception ex)
+        {
+            Log.Warn("search: the clipboard history could not be read", ex);
+            return;
+        }
+        finally
+        {
+            if (_clipboardReadingGen == gen) _clipboardReadingGen = -1;
+        }
         if (_window != null && IsOpen && Filter == SearchFilter.Clipboard) OnQuery();
     }
 
@@ -771,10 +836,14 @@ public sealed class SearchController : IDisposable
     public void Dispose()
     {
         _iconsLoaded.Stop();
+        _fade++;
+        _closing = false;
+        _clipboardGen++;
         _files.Dispose();
         _notes?.Dispose();
         _icons.Dispose();
         _usage.Save();
+        _window?.ResetFade();
         _window?.Close();
     }
 }

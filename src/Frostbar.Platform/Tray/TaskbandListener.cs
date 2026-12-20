@@ -37,8 +37,10 @@ public sealed class TaskbandListener : IDisposable
     readonly Dispatcher _ui;
     readonly ConcurrentDictionary<IntPtr, ReceivedMarks> _marks = new();
     readonly IntPtr _tray;
+    HwndSource? _source;
     IntPtr _window;
     Dispatcher? _loop;
+    volatile bool _disposed;
     int _telling;
     long _order;
 
@@ -63,26 +65,38 @@ public sealed class TaskbandListener : IDisposable
         IntPtr tray = OwnTray();
         if (tray == IntPtr.Zero) { Log.Info("taskband: no tray window of ours: the apps' taskbar progress and badges are not shown"); return null; }
         var listener = new TaskbandListener(ui, tray);
-        using var ready = new ManualResetEventSlim();
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         var thread = new Thread(() =>
         {
+            HwndSource? source = null;
             try
             {
                 // Message-only (HWND_MESSAGE) and never visible: it only answers.
-                var source = new HwndSource(new HwndSourceParameters("Frostbar.Taskband") { WindowStyle = 0, ParentWindow = new IntPtr(-3) });
+                source = new HwndSource(new HwndSourceParameters("Frostbar.Taskband") { WindowStyle = 0, ParentWindow = new IntPtr(-3) });
                 source.AddHook(listener.Hook);
+                listener._source = source;
                 listener._window = source.Handle;
                 listener._loop = Dispatcher.CurrentDispatcher;
                 Dispatcher.CurrentDispatcher.UnhandledException += (_, e) => { Log.Error("taskband: unhandled exception", e.Exception); e.Handled = true; };
             }
             catch (Exception ex) { Log.Warn("taskband: the window could not be made", ex); }
-            finally { ready.Set(); }
-            if (listener._window != IntPtr.Zero) Dispatcher.Run();
+            finally { ready.TrySetResult(listener._window != IntPtr.Zero); }
+            try
+            {
+                if (listener._window != IntPtr.Zero && !listener._disposed) Dispatcher.Run();
+            }
+            finally
+            {
+                try { Interlocked.Exchange(ref listener._source, null)?.Dispose(); } catch (Exception) { }
+            }
         }) { IsBackground = true, Name = "taskband" };
         thread.SetApartmentState(ApartmentState.STA);
         thread.Start();
-        ready.Wait(5000);
-        if (listener._window == IntPtr.Zero) return null;
+        if (!ready.Task.Wait(5000) || !ready.Task.Result || listener._window == IntPtr.Zero)
+        {
+            listener.Dispose();
+            return null;
+        }
         if (GetProp(tray, Property) is var was && was != IntPtr.Zero) Log.Info($"taskband: the tray had {Property} {was}; replaced");
         SetProp(tray, Property, listener._window);
         Log.Info($"taskband: taking the apps' taskbar progress and badges (tray {tray}, window {listener._window})");
@@ -185,19 +199,33 @@ public sealed class TaskbandListener : IDisposable
     /// <summary>Tells the UI thread once for changes close together (a progress comes several times a second).</summary>
     void Tell()
     {
-        if (Interlocked.Exchange(ref _telling, 1) == 1) return;
+        if (_disposed || Interlocked.Exchange(ref _telling, 1) == 1) return;
         _ui.BeginInvoke(DispatcherPriority.Background, () =>
         {
             Interlocked.Exchange(ref _telling, 0);
-            Changed?.Invoke();
+            if (!_disposed) Changed?.Invoke();
         });
     }
 
     public void Dispose()
     {
-        try { if (GetProp(_tray, Property) == _window) RemoveProp(_tray, Property); }
+        _disposed = true;
+        try { if (_window != IntPtr.Zero && GetProp(_tray, Property) == _window) RemoveProp(_tray, Property); }
         catch (Exception) { }
-        _loop?.InvokeShutdown();
+        var loop = _loop;
+        if (loop != null)
+        {
+            try
+            {
+                // Dispose the HwndSource on its STA thread and end the loop asynchronously so exit cannot hang.
+                loop.BeginInvoke(DispatcherPriority.Normal, () =>
+                {
+                    try { Interlocked.Exchange(ref _source, null)?.Dispose(); } catch (Exception) { }
+                });
+                loop.BeginInvokeShutdown(DispatcherPriority.Normal);
+            }
+            catch (Exception) { }
+        }
         _marks.Clear();
     }
 }

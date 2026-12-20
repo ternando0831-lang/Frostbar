@@ -17,7 +17,7 @@ public sealed class RefreshSteps
     /// <summary>0 to 1 over <paramref name="ms"/>, for a tick <paramref name="elapsedMs"/> after the beginning, refreshes <paramref name="periodMs"/> apart.</summary>
     public double Next(double elapsedMs, double periodMs, double ms)
     {
-        long frame = (long)Math.Round(elapsedMs / periodMs);
+        long frame = (long)Math.Round(elapsedMs / periodMs, MidpointRounding.AwayFromZero);
         Frame = frame <= Frame ? Frame + 1 : frame;
         return ms <= 0 ? 1 : Math.Min(1, Frame * periodMs / ms);
     }

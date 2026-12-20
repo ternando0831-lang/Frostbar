@@ -169,6 +169,7 @@ public sealed class Plate
         _dress.Children.InsertAbove(_edgeVisual, _rimVisual);
         _material = material;
         Apply();
+        if (SpecLeftOut is { Count: > 0 } off) LeaveOut(off);
     }
 
     readonly SpriteVisual _band;
@@ -203,20 +204,23 @@ public sealed class Plate
     {
         bool on = _glassOn > 0 && _material.Edge;
         _band.IsVisible = on;
+        KeepLeftOut(); // after ApplyGlass's too, which comes here
         // Not before the plate has its size: the Dock's material asks for a pill (a radius far past any plate, cut to
         // half its thickness), and its band's picture made at that radius overflowed and the shell did not start
         // (2026-10-18, 27's edge on the Dock). SetBounds comes back here.
-        if (!on || float.IsNaN(_bounds.x)) return;
+        // Defer WPF RenderTargetBitmap generation while the lens draws its own band; Overlays creates it if the lens comes off.
+        if (!on || _lensShown || float.IsNaN(_bounds.x)) return;
         var key = ((int)Math.Round(Radius), BandPx);
         if (key == _bandKey) return;
         _bandKey = key;
-        if (_bandFactory == null)
+        if (_bandFactory == null || _bandFactory.IsDisposed)
         {
+            bool first = _bandFactory == null;
             _bandFactory = SurfaceFactory.Shared(Shell.Monitors.Primary());
-            GlassBand.Replaced += BandAgain;
+            if (first) GlassBand.Replaced += BandAgain;
         }
         _band.Brush = GlassBand.Brush(_bandFactory, key.Item1, key.Item2);
-        _band.Opacity = _lensShown ? 0 : _glassOn; // the lens draws its own band
+        _band.Opacity = _glassOn;
     }
 
     // The band's width (pixels): about 5 DIPs at 125%.
@@ -397,8 +401,8 @@ public sealed class Plate
             if (!_pointOn) return;
             _pointOn = false;
             PointLightsOn--;
-            Fade(_pointGlow, 0, 250);
-            Fade(_pointRimVisual, 0, 250);
+            Fade(_pointGlow, 0, Frostbar.Core.Shell.MotionTable.PointLightOut);
+            Fade(_pointRimVisual, 0, Frostbar.Core.Shell.MotionTable.PointLightOut);
             return;
         }
         _pointGlowBrush.EllipseCenter = p;
@@ -408,8 +412,8 @@ public sealed class Plate
         if (_pointOn) return;
         _pointOn = true;
         PointLightsOn++;
-        Fade(_pointGlow, 1, 150);
-        Fade(_pointRimVisual, _glassOn, 150);
+        Fade(_pointGlow, 1, Frostbar.Core.Shell.MotionTable.PointLightIn);
+        Fade(_pointRimVisual, _glassOn, Frostbar.Core.Shell.MotionTable.PointLightIn);
     }
 
     /// <summary>The pointer light is on (diagnostics).</summary>
@@ -417,6 +421,50 @@ public sealed class Plate
 
     /// <summary>How many plates have the pointer light on now (diagnostics).</summary>
     public static int PointLightsOn { get; private set; }
+
+    bool _growing;
+
+    /// <summary>
+    /// The plate grows out of its item or goes back into it (a panel materializing, Fades): its rim's line, glints and
+    /// darkened edge are not drawn meanwhile, and come in over <see cref="Frostbar.Core.Shell.MotionTable.RimIn"/> once it
+    /// has grown (<paramref name="fadeIn"/>). Shapes are made again for each size: at every step of the growing, for each
+    /// of a panel's 12 pieces, DWM missed a refresh at the first step and near the end whenever it had more to do (a
+    /// screen being captured; 2026-11-20, nc-appear filmed: 10 missed in 5 openings, none without them). Drawn at their
+    /// last size and scaled instead, they were made again all the same (7 in 5). The lens, where it runs, draws its own
+    /// rim, and these are off under it anyway (<see cref="Overlays"/>).
+    /// </summary>
+    public void SetGrowing(bool growing, bool fadeIn)
+    {
+        if (growing == _growing) return;
+        _growing = growing;
+        Shapes(fadeIn);
+    }
+
+    /// <summary>Not drawn while growing (diagnostics).</summary>
+    public bool Growing => _growing;
+
+    /// <summary>The rim's shapes shown as the glass and its growing have them; coming in faded when <paramref name="fadeIn"/>.</summary>
+    void Shapes(bool fadeIn)
+    {
+        bool on = _glassOn > 0;
+        foreach (var (v, wanted, opacity) in new (Visual, bool, float)[]
+                 {
+                     (_rimVisual, true, 1), // the material's own faint outline: the lens leaves it
+                     (_glass, on, _lensShown ? 0 : 1),
+                     (_edgeVisual, on && _material.Edge, _lensShown ? 0 : 1),
+                 })
+        {
+            bool show = wanted && !_growing;
+            if (show && fadeIn && !v.IsVisible && opacity > 0)
+            {
+                v.StopAnimation("Opacity");
+                v.Opacity = 0;
+                Fade(v, opacity, Frostbar.Core.Shell.MotionTable.RimIn);
+            }
+            v.IsVisible = show;
+        }
+        KeepLeftOut();
+    }
 
     void Fade(Visual v, float to, double ms)
     {
@@ -450,7 +498,7 @@ public sealed class Plate
         _lens.Opacity = 0;
         var a = _c.CreateScalarKeyFrameAnimation();
         a.InsertKeyFrame(1f, 1f, _c.CreateCubicBezierEasingFunction(new Vector2(0.2f, 0.8f), new Vector2(0.25f, 1f)));
-        a.Duration = TimeSpan.FromMilliseconds(150);
+        a.Duration = TimeSpan.FromMilliseconds(Frostbar.Core.Shell.MotionTable.LensAppear);
         _lens.StartAnimation("Opacity", a);
     }
 
@@ -493,11 +541,12 @@ public sealed class Plate
         if (_lensShown == lens) return;
         _lensShown = lens;
         OverlayChanges++;
+        if (!lens) Band();
         // The material's own faint outline stays (the light theme's: light glass over a white window keeps its edge).
         foreach (var (v, back) in new (Visual, float)[] { (_band, _glassOn), (_edgeVisual, 1), (_sheen, 1), (_glass, 1) })
         {
             float to = lens ? 0 : back;
-            if (appear) Fade(v, to, 150);
+            if (appear) Fade(v, to, Frostbar.Core.Shell.MotionTable.LensAppear);
             else { v.StopAnimation("Opacity"); v.Opacity = to; }
         }
     }
@@ -524,6 +573,19 @@ public sealed class Plate
     }
 
     Dictionary<Visual, bool>? _left;
+
+    /// <summary>
+    /// Diagnostics (a spec's shell, FROSTBAR_E2E_GLASS_OFF): these layers (<see cref="LeaveOut"/>'s names, and "vivid": the
+    /// backdrop not made more vivid) left out of every plate made from now on, and kept out: what each costs DWM as a
+    /// panel of pieces opens (2026-11-20, a refresh missed at its second step with Liquid Glass only).
+    /// </summary>
+    public static IReadOnlyCollection<string>? SpecLeftOut { get; set; }
+
+    /// <summary>The layers left out kept out (the glass's own code shows them again).</summary>
+    void KeepLeftOut()
+    {
+        if (_left != null) foreach (var v in _left.Keys) v.IsVisible = false;
+    }
 
     public void SetMaterial(Material m) { _material = m; Apply(); }
 
@@ -596,7 +658,7 @@ public sealed class Plate
         var m = _material;
         Corners();
         float glass = m.Kind == MaterialKind.Blur ? Math.Clamp(m.Glass, 0, 1) : 0;
-        _backdrop.Brush = m.Kind != MaterialKind.Blur ? null : glass > 0 ? Vivid(glass) : _host;
+        _backdrop.Brush = m.Kind != MaterialKind.Blur ? null : glass > 0 && SpecLeftOut?.Contains("vivid") != true ? Vivid(glass) : _host;
         _tint.Brush = m.Kind == MaterialKind.Clear ? null : _c.CreateColorBrush(m.Tint);
         _rim.StrokeBrush = m.Rim.A == 0 ? null : _c.CreateColorBrush(m.Rim);
         ApplyGlass(glass);
@@ -644,12 +706,11 @@ public sealed class Plate
     {
         bool on = g > 0;
         _glassOn = g;
-        _glass.IsVisible = on;
         _sheen.IsVisible = on;
         _light.IsVisible = on;
         _lightRimVisual.IsVisible = on;
         bool edge = on && _material.Edge;
-        _edgeVisual.IsVisible = edge;
+        Shapes(fadeIn: false);
         // macOS 27: the highlight sits just inside the darkened edge.
         float inset = edge ? 1 + SpecularInset : SpecularInset;
         if (inset != _specInset)

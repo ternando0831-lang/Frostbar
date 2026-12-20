@@ -171,6 +171,33 @@ public static class Taskbar
         }
     }
 
+    /// <summary>Switches between "hide" and "transparent" without flashing the taskbar visible.</summary>
+    public static void SwitchStrategy(string to)
+    {
+        if (to == "transparent")
+        {
+            // Make fully transparent before showing so the taskbar never flashes on screen.
+            MakeTransparent();
+            foreach (var h in Hidden())
+                if (!Native.IsWindowVisible(h))
+                    Native.SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, Native.SWP_SHOWWINDOW | Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE);
+        }
+        else
+        {
+            // Hide before clearing transparency so the taskbar never flashes opaque.
+            HideWindows();
+            foreach (var h in Hidden())
+            {
+                long ex = Native.ExStyle(h);
+                if ((ex & Native.WS_EX_LAYERED) != 0)
+                {
+                    Native.SetLayeredWindowAttributes(h, 0, 255, 2 /*LWA_ALPHA*/);
+                    Native.SetExStyle(h, ex & ~Native.WS_EX_LAYERED);
+                }
+            }
+        }
+    }
+
     /// <summary>Something brought a taskbar back (visible for "hide", opaque for "transparent").</summary>
     public static bool AnyShowing(string strategy) => Hidden().Any(h => Showing(h, strategy));
 

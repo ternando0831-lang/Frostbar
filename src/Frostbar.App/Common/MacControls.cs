@@ -138,8 +138,11 @@ public static class MacControls
             _raised = new Border
             {
                 CornerRadius = new CornerRadius(5), Background = RaisedFill(t.Dark),
+                BorderBrush = Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x28, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x18, 0, 0, 0))),
+                BorderThickness = new Thickness(0.5),
                 HorizontalAlignment = HorizontalAlignment.Left, RenderTransform = _raisedAt, IsHitTestVisible = false, Visibility = Visibility.Collapsed,
             };
+            var partHover = Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x12, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0A, 0, 0, 0)));
             for (int i = 0; i < labels.Count; i++)
             {
                 int index = i;
@@ -150,13 +153,15 @@ public static class MacControls
                 };
                 // Chosen by a press that began on it (a pop-up's dismissing press, or one slid over from a label, chose it).
                 bool pressed = false;
+                part.MouseEnter += (_, _) => { if (index != _index) part.Background = partHover; };
                 part.MouseLeftButtonDown += (_, _) => pressed = true;
-                part.MouseLeave += (_, _) => pressed = false;
+                part.MouseLeave += (_, _) => { pressed = false; part.Background = Brushes.Transparent; };
                 part.MouseLeftButtonUp += (_, e) =>
                 {
                     e.Handled = true;
                     if (!pressed) return;
                     pressed = false;
+                    part.Background = Brushes.Transparent;
                     if (index == _index) return;
                     Select(index);
                     chosen(index);
@@ -182,6 +187,7 @@ public static class MacControls
         {
             if (index == _index) return;
             _index = index;
+            if (index >= 0 && index < _parts.Count) _parts[index].Background = Brushes.Transparent;
             Raise(animate: _animate && IsLoaded && IsVisible);
         }
 
@@ -372,12 +378,17 @@ public static class MacControls
             CornerRadius = new CornerRadius(6);
             Padding = new Thickness(10, 3, 6, 4);
             MinWidth = 132;
-            Background = new SolidColorBrush(t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Colors.White);
+            var restFill = new SolidColorBrush(t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Colors.White);
+            var hoverFill = new SolidColorBrush(t.Dark ? Color.FromArgb(0x52, 0xFF, 0xFF, 0xFF) : Color.FromRgb(0xF9, 0xF9, 0xFA));
+            restFill.Freeze();
+            hoverFill.Freeze();
+            Background = restFill;
+            MouseEnter += (_, _) => Background = hoverFill;
+            MouseLeave += (_, _) => Background = restFill;
             BorderBrush = new SolidColorBrush(t.Dark ? Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x33, 0, 0, 0));
             BorderThickness = new Thickness(0.5);
             _text.Foreground = text;
-            var chevron = Glyphs.Stroke(Glyphs.Chevron, 11, text, 1.6);
-            chevron.LayoutTransform = new RotateTransform(90);
+            var chevron = Glyphs.Stroke(Glyphs.UpDownChevrons, 12, text, 1.5);
             chevron.Margin = new Thickness(8, 0, 0, 0);
             chevron.VerticalAlignment = VerticalAlignment.Center;
             var row = new DockPanel { LastChildFill = true };
@@ -446,7 +457,11 @@ public static class MacControls
         }
 
         /// <summary>Closes the list (Esc: the window's own Esc closed the whole settings window under it).</summary>
-        public void CloseList() => _host.Close();
+        public void CloseList()
+        {
+            _opened++;
+            _host.Close();
+        }
 
         /// <summary>Every label it offers (the settings' search reads the unchosen ones too).</summary>
         public IReadOnlyList<string> Labels => _labels;
@@ -596,7 +611,11 @@ public static class MacControls
             MouseLeftButtonUp += (_, e) => { e.Handled = true; Open(); };
         }
 
-        public void CloseList() => _host.Close();
+        public void CloseList()
+        {
+            _opened++;
+            _host.Close();
+        }
 
         void Open()
         {

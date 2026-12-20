@@ -37,6 +37,12 @@ public sealed class AppGridWindow : Window
     public ContainerVisual Overlay => _backdrop.Overlay;
     /// <summary>The IME is composing: the text is not final yet (the filter waits).</summary>
     public bool Composing { get; private set; }
+    /// <summary>The search field holds the keyboard (used to avoid swallowing caret arrows while typing).</summary>
+    public bool SearchFocused => Field.IsKeyboardFocused;
+    bool _hadComposition;
+
+    /// <summary>Clears any stale IME composing flag (when the grid opens or closes).</summary>
+    public void ResetComposing() { Composing = false; _hadComposition = false; }
 
     /// <summary>The field's text changed, once it is final (not while the IME composes).</summary>
     public event Action? QueryChanged;
@@ -102,9 +108,15 @@ public sealed class AppGridWindow : Window
             if (!Composing) QueryChanged?.Invoke();
         };
         // As in the search panel: the IME's text is not the query yet.
-        TextCompositionManager.AddPreviewTextInputStartHandler(Field, (_, _) => Composing = true);
+        TextCompositionManager.AddPreviewTextInputStartHandler(Field, (_, _) => { Composing = true; _hadComposition = true; });
         TextCompositionManager.AddPreviewTextInputUpdateHandler(Field, (_, e) => Composing = e.TextComposition.CompositionText.Length > 0);
-        TextCompositionManager.AddPreviewTextInputHandler(Field, (_, _) => { Composing = false; Dispatcher.BeginInvoke(() => QueryChanged?.Invoke()); });
+        TextCompositionManager.AddPreviewTextInputHandler(Field, (_, _) =>
+        {
+            if (!Composing && !_hadComposition) return;
+            Composing = false;
+            _hadComposition = false;
+            Dispatcher.BeginInvoke(() => QueryChanged?.Invoke());
+        });
         // A click around the field (its frame, the magnifier) puts the caret in it.
         _fieldBox.MouseLeftButtonDown += (_, e) => { Field.Focus(); e.Handled = true; };
         _backdrop = new WindowBackdrop(this, m) { TakesSpill = false }; // the ground under the grid, not a thing on it: no press's light

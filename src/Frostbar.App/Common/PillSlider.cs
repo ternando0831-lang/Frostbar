@@ -84,6 +84,7 @@ public sealed class PillSlider : FrameworkElement, Inks.ITinted
         Height = height;
         Cursor = Cursors.Arrow;
         Focusable = false;
+        Unloaded += (_, _) => { _dragging = false; Hold(false); };
     }
 
     public void SetColors(Brush track, Brush fill, Brush glyph, Brush shadow)
@@ -130,10 +131,20 @@ public sealed class PillSlider : FrameworkElement, Inks.ITinted
             {
                 var bar = new Rect(0, r - Bar / 2, w, Bar);
                 d.DrawRoundedRectangle(TrackBrush, null, bar, Bar / 2, Bar / 2);
-                d.DrawRoundedRectangle(_fill, null, new Rect(0, bar.Y, Math.Max(Bar, knob), Bar), Bar / 2, Bar / 2);
+                if (Drawn > 0.001)
+                {
+                    double fillW = Math.Clamp(Drawn * w, 0, w);
+                    if (fillW < Bar)
+                    {
+                        d.PushClip(new RectangleGeometry(bar, Bar / 2, Bar / 2));
+                        d.DrawRoundedRectangle(_fill, null, new Rect(0, bar.Y, fillW, Bar), fillW / 2, Bar / 2);
+                        d.Pop();
+                    }
+                    else d.DrawRoundedRectangle(_fill, null, new Rect(0, bar.Y, fillW, Bar), Bar / 2, Bar / 2);
+                }
             }
             Bar27(dc);
-            GlassKnob.Draw(dc, GlassKnob.Along(GlassKnob.Round(new Point(knob, r), r - 1, p), GlassKnob.StretchOf(this) * p), p, Bar27);
+            if (p > 0) GlassKnob.Draw(dc, GlassKnob.Along(GlassKnob.Round(new Point(knob, r), r - 1, p), GlassKnob.StretchOf(this) * p), p, Bar27);
             return;
         }
         void Track(DrawingContext d)
@@ -184,7 +195,7 @@ public sealed class PillSlider : FrameworkElement, Inks.ITinted
         base.OnMouseLeftButtonDown(e);
         _dragging = CaptureMouse();
         GlassKnob.DragEnds(this); // a new drag: no speed yet
-        Hold(true);
+        if (_dragging) Hold(true);
         Move(ValueAt(e.GetPosition(this).X));
         e.Handled = true;
     }
@@ -212,8 +223,10 @@ public sealed class PillSlider : FrameworkElement, Inks.ITinted
     protected override void OnLostMouseCapture(MouseEventArgs e)
     {
         base.OnLostMouseCapture(e);
+        bool was = _dragging;
         _dragging = false;
         Hold(false);
+        if (was) LetGo?.Invoke(_value);
     }
 
     protected override void OnMouseWheel(MouseWheelEventArgs e)

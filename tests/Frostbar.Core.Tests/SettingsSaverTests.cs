@@ -111,4 +111,75 @@ public sealed class SettingsSaverTests : IDisposable
         Assert.StartsWith("not saved", failed[0]);
         Assert.Equal(64, SettingsStore.Load(File_).Settings.Dock.IconSize); // untouched
     }
+
+    [Fact]
+    public void A_save_retries_on_transient_UnauthorizedAccessException()
+    {
+        var failed = new List<string>();
+        int attempts = 0;
+        var saver = new SettingsSaver(File_, (what, _) => failed.Add(what), write: (path, text) =>
+        {
+            if (++attempts < 3) throw new UnauthorizedAccessException("transient lock");
+            return SettingsStore.Write(path, text);
+        });
+        saver.Save(WithIcons(56));
+        Assert.True(saver.Wait(Long));
+        Assert.Equal(3, attempts);
+        Assert.Empty(failed);
+        Assert.Equal(56, SettingsStore.Load(File_).Settings.Dock.IconSize);
+    }
+
+    [Fact]
+    public void A_persistent_UnauthorizedAccessException_stops_after_Tries()
+    {
+        var failed = new List<string>();
+        int attempts = 0;
+        var saver = new SettingsSaver(File_, (what, _) => failed.Add(what), write: (_, _) =>
+        {
+            attempts++;
+            throw new UnauthorizedAccessException("denied");
+        });
+        saver.Save(WithIcons(56));
+        Assert.True(saver.Wait(Long));
+        Assert.Equal(SettingsSaver.Tries, attempts);
+        Assert.Equal(["saving failed"], failed);
+    }
+
+    [Theory]
+    [InlineData(1175)]
+    [InlineData(1176)]
+    [InlineData(1177)]
+    public void A_save_retries_on_replace_IOException_error_codes(int win32Error)
+    {
+        var failed = new List<string>();
+        int attempts = 0;
+        int hresult = unchecked((int)(0x80070000u | (uint)win32Error));
+        var saver = new SettingsSaver(File_, (what, _) => failed.Add(what), write: (path, text) =>
+        {
+            if (++attempts == 1) throw new IOException($"replace error {win32Error}", hresult);
+            return SettingsStore.Write(path, text);
+        });
+        saver.Save(WithIcons(60));
+        Assert.True(saver.Wait(Long));
+        Assert.Equal(2, attempts);
+        Assert.Empty(failed);
+        Assert.Equal(60, SettingsStore.Load(File_).Settings.Dock.IconSize);
+    }
+
+    [Fact]
+    public void A_save_does_not_retry_unrelated_IOException()
+    {
+        var failed = new List<string>();
+        int attempts = 0;
+        int diskFull = unchecked((int)(0x80070000u | 112u));
+        var saver = new SettingsSaver(File_, (what, _) => failed.Add(what), write: (_, _) =>
+        {
+            attempts++;
+            throw new IOException("disk full", diskFull);
+        });
+        saver.Save(WithIcons(60));
+        Assert.True(saver.Wait(Long));
+        Assert.Equal(1, attempts);
+        Assert.Equal(["saving failed"], failed);
+    }
 }

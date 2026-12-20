@@ -55,11 +55,11 @@ public static class Watchdog
             {
                 if (Native.WaitForSingleObject(proc, 1000) == 0 /*WAIT_OBJECT_0*/) { OnOwnerGone(store, ownerPid); return 0; }
                 // Re-read state.json only when it changed (reading it every tick cost more CPU than the shell itself).
+                // Keep the previous stateStamp when TryLoad fails (held by another process) so the next tick retries.
                 var stamp = File.Exists(store.Path) ? File.GetLastWriteTimeUtc(store.Path) : DateTime.MinValue;
-                if (stamp != stateStamp)
+                if (stamp != stateStamp && store.TryLoad(out var st))
                 {
                     stateStamp = stamp;
-                    var st = store.Load();
                     replaced = st.Owner != null && st.Owner.Pid != ownerPid;
                     hb = st.Owner?.Pid == ownerPid ? new IntPtr(st.Owner.HeartbeatHwnd) : IntPtr.Zero;
                 }
@@ -109,32 +109,37 @@ public static class Watchdog
         bool afterCrash = !st.CleanExit && st.EndedBy == null && SettingsStore.Load(AppPaths.SettingsFile).Settings.General.RelaunchAfterCrash;
         var now = DateTimeOffset.Now;
         var decision = RelaunchPlanner.Decide(st, afterCrash, Native.ShuttingDown(), now);
+        bool relaunched = false;
         switch (decision.Kind)
         {
             case RelaunchKind.AfterCrash:
                 store.Update(s => s.Relaunches = CrashRelaunchPolicy.Record(s.Relaunches, now));
-                StartAgain(st, "after a crash");
-                return;
+                relaunched = StartAgain(st, "after a crash");
+                break;
             case RelaunchKind.AfterCloseApp:
                 Log.Info($"it closed for another program: starting it again in {RelaunchPlanner.CloseAppDelay.TotalSeconds:0} s");
-                if (!WaitToStartAgain(store, ownerPid)) return;
-                store.Update(s => s.CloseAppRelaunches = CloseAppRelaunchPolicy.Record(s.CloseAppRelaunches, DateTimeOffset.Now));
-                StartAgain(st, "after closing for another program");
-                return;
+                if (WaitToStartAgain(store, ownerPid))
+                {
+                    store.Update(s => s.CloseAppRelaunches = CloseAppRelaunchPolicy.Record(s.CloseAppRelaunches, DateTimeOffset.Now));
+                    relaunched = StartAgain(st, "after closing for another program");
+                }
+                break;
             default:
                 if (!st.CleanExit || st.EndedBy != null) Log.Info($"not starting it again: {decision.Why}");
-                if (st.CleanExit) KeepOnTop(store, ownerPid);
-                return;
+                break;
         }
+        if (!relaunched && !Native.ShuttingDown() && st.EndedBy != ShellState.SessionEnded)
+            KeepOnTop(store, ownerPid);
     }
 
-    static void StartAgain(ShellState st, string why)
+    static bool StartAgain(ShellState st, string why)
     {
         // Without the owner's command line it would start on the default profile (a spec's shell on the user's state).
-        if (st.Owner == null) { Log.Warn($"not starting it again {why}: its command line was not kept"); return; }
+        if (st.Owner == null) { Log.Warn($"not starting it again {why}: its command line was not kept"); return false; }
         string args = st.Owner.Args;
         int pid = Native.StartDetached(AppPaths.ExePath, (args + " --relaunched").Trim());
         Log.Info(pid != 0 ? $"started again {why} (pid {pid})" : "could not start it again");
+        return pid != 0;
     }
 
     /// <summary>
@@ -166,6 +171,7 @@ public static class Watchdog
         bool asked = false;
         while (sw.Elapsed < TimeSpan.FromMinutes(3))
         {
+            if (Native.ShuttingDown()) return;
             var st = store.Load();
             if (st.Owner != null && st.Owner.Pid != ownerPid) { if (asked) Log.Info("another shell started: it keeps the taskbar"); return; }
             if (st.Taskbar is not { } saved || Taskbar.Primary() == IntPtr.Zero) return;

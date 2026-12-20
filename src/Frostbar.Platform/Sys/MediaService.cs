@@ -24,7 +24,7 @@ public sealed class MediaService : IDisposable
     // The session pressed from a panel stays while Windows turns to another that already played (Core's MediaFocus).
     readonly MediaFocus<GlobalSystemMediaTransportControlsSession> _focus = new(SameApp.Instance);
     int _version;
-    bool _disposed;
+    volatile bool _disposed;
 
     public NowPlaying? Current { get; private set; }
     /// <summary>Something else plays, or what plays changed (UI thread).</summary>
@@ -42,12 +42,16 @@ public sealed class MediaService : IDisposable
     {
         try
         {
-            _manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
-            if (_disposed) return;
-            _onCurrent = (_, _) => Attach();
-            _onSessions = (_, _) => Attach(); // a session held may be gone
-            _manager.CurrentSessionChanged += _onCurrent;
-            _manager.SessionsChanged += _onSessions;
+            var manager = await GlobalSystemMediaTransportControlsSessionManager.RequestAsync();
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _manager = manager;
+                _onCurrent = (_, _) => Attach();
+                _onSessions = (_, _) => Attach(); // a session held may be gone
+                _manager.CurrentSessionChanged += _onCurrent;
+                _manager.SessionsChanged += _onSessions;
+            }
             Attach();
         }
         catch (Exception ex) { Log.Info("media controls unavailable: " + ex.Message); }
@@ -55,51 +59,65 @@ public sealed class MediaService : IDisposable
 
     void Attach()
     {
-        if (_disposed || _manager == null) return;
-        GlobalSystemMediaTransportControlsSession? next;
-        try { next = _manager.GetCurrentSession(); }
-        catch (Exception ex) { Log.Debug("media: " + ex.Message); return; }
+        GlobalSystemMediaTransportControlsSessionManager? manager;
+        bool hasHeld;
         lock (_gate)
         {
-            if (_focus.Held != null)
+            if (_disposed || _manager == null) return;
+            manager = _manager;
+            hasHeld = _focus.Held != null;
+        }
+        GlobalSystemMediaTransportControlsSession? next;
+        try { next = manager.GetCurrentSession(); }
+        catch (Exception ex) { Log.Debug("media: " + ex.Message); return; }
+        IReadOnlyList<GlobalSystemMediaTransportControlsSession>? all = null;
+        if (hasHeld)
+        {
+            try { all = manager.GetSessions(); }
+            catch (Exception ex) { Log.Debug("media: " + ex.Message); }
+        }
+        GlobalSystemMediaTransportControlsSession? prev;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            if (_focus.Held != null && all != null)
             {
-                try
-                {
-                    var all = _manager.GetSessions();
-                    next = _focus.Choose(next, all);
-                    Log.Debug($"media: the current session changed with one held ({all.Count} sessions): {_focus.Why}");
-                }
-                catch (Exception ex) { Log.Debug("media: " + ex.Message); }
+                next = _focus.Choose(next, all);
+                Log.Debug($"media: the current session changed with one held ({all.Count} sessions): {_focus.Why}");
             }
-            if (_session != null)
-            {
-                _session.MediaPropertiesChanged -= OnMediaChanged;
-                _session.PlaybackInfoChanged -= OnPlaybackChanged;
-            }
+            prev = _session;
             _session = next;
-            if (_session != null)
-            {
-                _session.MediaPropertiesChanged += OnMediaChanged;
-                _session.PlaybackInfoChanged += OnPlaybackChanged;
-            }
+        }
+        if (prev != null)
+        {
+            try { prev.MediaPropertiesChanged -= OnMediaChanged; } catch (Exception ex) { Log.Debug("media: detach props: " + ex.Message); }
+            try { prev.PlaybackInfoChanged -= OnPlaybackChanged; } catch (Exception ex) { Log.Debug("media: detach info: " + ex.Message); }
+        }
+        if (next != null && !_disposed)
+        {
+            try { next.MediaPropertiesChanged += OnMediaChanged; } catch (Exception ex) { Log.Debug("media: attach props: " + ex.Message); }
+            try { next.PlaybackInfoChanged += OnPlaybackChanged; } catch (Exception ex) { Log.Debug("media: attach info: " + ex.Message); }
         }
         _ = ReadAsync();
     }
 
-    void OnMediaChanged(GlobalSystemMediaTransportControlsSession s, MediaPropertiesChangedEventArgs e) => _ = ReadAsync();
-    void OnPlaybackChanged(GlobalSystemMediaTransportControlsSession s, PlaybackInfoChangedEventArgs e) => _ = ReadAsync();
+    void OnMediaChanged(GlobalSystemMediaTransportControlsSession s, MediaPropertiesChangedEventArgs e) { if (!_disposed) _ = ReadAsync(); }
+    void OnPlaybackChanged(GlobalSystemMediaTransportControlsSession s, PlaybackInfoChangedEventArgs e) { if (!_disposed) _ = ReadAsync(); }
 
     /// <summary>Reads the session again; an older read that finishes later is dropped.</summary>
     async Task ReadAsync()
     {
+        if (_disposed) return;
         int version = Interlocked.Increment(ref _version);
-        var session = _session;
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_gate) session = _session;
         NowPlaying? now = null;
         try
         {
             if (session != null)
             {
                 var props = await session.TryGetMediaPropertiesAsync();
+                if (_disposed) return;
                 var info = session.GetPlaybackInfo();
                 var controls = info?.Controls;
                 BitmapSource? art = null;
@@ -123,7 +141,7 @@ public sealed class MediaService : IDisposable
         if (version != Volatile.Read(ref _version) || _disposed) return;
         _ = _ui.BeginInvoke(() =>
         {
-            if (version != _version) return;
+            if (_disposed || version != Volatile.Read(ref _version)) return;
             Current = now;
             Changed?.Invoke();
         });
@@ -198,24 +216,36 @@ public sealed class MediaService : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        if (_manager is { } manager)
+        GlobalSystemMediaTransportControlsSessionManager? manager;
+        Windows.Foundation.TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, CurrentSessionChangedEventArgs>? onCurrent;
+        Windows.Foundation.TypedEventHandler<GlobalSystemMediaTransportControlsSessionManager, SessionsChangedEventArgs>? onSessions;
+        GlobalSystemMediaTransportControlsSession? session;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            manager = _manager; _manager = null;
+            onCurrent = _onCurrent; _onCurrent = null;
+            onSessions = _onSessions; _onSessions = null;
+            session = _session; _session = null;
+        }
+        if (manager != null)
         {
             try
             {
-                if (_onCurrent != null) manager.CurrentSessionChanged -= _onCurrent;
-                if (_onSessions != null) manager.SessionsChanged -= _onSessions;
+                if (onCurrent != null) manager.CurrentSessionChanged -= onCurrent;
+                if (onSessions != null) manager.SessionsChanged -= onSessions;
             }
             catch (Exception ex) { Log.Debug("media: " + ex.Message); }
         }
-        lock (_gate)
+        if (session != null)
         {
-            if (_session != null)
+            try
             {
-                _session.MediaPropertiesChanged -= OnMediaChanged;
-                _session.PlaybackInfoChanged -= OnPlaybackChanged;
-                _session = null;
+                session.MediaPropertiesChanged -= OnMediaChanged;
+                session.PlaybackInfoChanged -= OnPlaybackChanged;
             }
+            catch (Exception ex) { Log.Debug("media: " + ex.Message); }
         }
     }
 }

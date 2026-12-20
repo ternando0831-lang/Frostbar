@@ -79,10 +79,12 @@ public sealed class MenuController
         // Opened again while this one is being made (making its glass can let messages through, as the volume display's
         // did on 2026-10-28): that one is not made, or the one made first would take its place and leave it open for good.
         if (_making) return;
+        int gen = ++_gen;
         _making = true;
         MenuPopup popup;
         try { popup = _makePopup(menu); }
         finally { _making = false; }
+        if (gen != _gen) { popup.Close(); return; }
         popup.Hovered += i => Hover(popup, i);
         popup.Clicked += i => Activate(popup, i);
         var title = _bar.TitleRect(index);
@@ -234,10 +236,12 @@ public sealed class MenuController
         var parent = _popup;
         var item = parent.Items[row];
         if (_making) return; // as Open: one made at a time
+        int gen = ++_gen;
         _making = true;
         MenuPopup child;
         try { child = _makePopup(new Menu(parent.Menu.Id + "/" + item.Id, item.Label, item.Children!)); }
         finally { _making = false; }
+        if (gen != _gen || _popup != parent) { child.Close(); return; }
         child.Hovered += i =>
         {
             child.SetHighlight(i);
@@ -260,6 +264,7 @@ public sealed class MenuController
 
     void CloseChild()
     {
+        _gen++;
         if (_child == null) return;
         _child.Close();
         _child = null;
@@ -293,6 +298,7 @@ public sealed class MenuController
     }
 
     bool _choosing, _making;
+    int _gen;
 
     void Activate(MenuPopup popup, int index)
     {
@@ -398,19 +404,26 @@ public sealed class MenuController
         return true;
     }
 
-    public void Close()
+    public void Close() => Close(fade: true);
+
+    /// <summary>Closes any open menus or panels immediately without a fade-out animation. Returns true if any was open.</summary>
+    public bool CloseImmediately() => Close(fade: false);
+
+    bool Close(bool fade)
     {
-        if (!IsOpen && _panel == null && _open == int.MinValue) return;
+        _gen++;
+        _choosing = false;
+        if (!IsOpen && _panel == null && _open == int.MinValue) return false;
         foreach (var id in _keyIds) _hotkeys.Unregister(id);
         _keyIds.Clear();
         // Closing for good fades out (switching to another menu does not: ClosePopup), the submenu with it.
         Due(-2, 0);
-        _child?.CloseFading();
+        if (_child != null) { if (fade) _child.CloseFading(); else _child.Close(); }
         _child = null;
         _childRow = -1;
-        _popup?.CloseFading();
+        if (_popup != null) { if (fade) _popup.CloseFading(); else _popup.Close(); }
         _popup = null;
-        _panel?.CloseFading();
+        if (_panel != null) { if (fade) _panel.CloseFading(); else _panel.Close(); }
         _panel = null;
         _shields.Hide();
         _open = int.MinValue;
@@ -418,6 +431,7 @@ public sealed class MenuController
         _bar.SetOpen(null);
         _bar.SetStatusOpen(null);
         Closed?.Invoke();
+        return true;
     }
 
     /// <summary>The menus and panels are all closed for good (not one switched for another).</summary>

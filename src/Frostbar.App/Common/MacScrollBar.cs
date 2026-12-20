@@ -30,7 +30,14 @@ public static class MacScrollBar
                       <Thumb>
                         <Thumb.Template>
                           <ControlTemplate TargetType="Thumb">
-                            <Border CornerRadius="3" Margin="3,4,3,4" Background="#80888888"/>
+                            <Border x:Name="Bar" CornerRadius="3" Margin="3.5,4,3.5,4" Background="#80888888" BorderBrush="#22FFFFFF" BorderThickness="0.5"/>
+                            <ControlTemplate.Triggers>
+                              <DataTrigger Binding="{Binding IsMouseOver, RelativeSource={RelativeSource AncestorType=ScrollBar}}" Value="True">
+                                <Setter TargetName="Bar" Property="Margin" Value="2,4,2,4"/>
+                                <Setter TargetName="Bar" Property="CornerRadius" Value="4"/>
+                                <Setter TargetName="Bar" Property="Background" Value="#A8888888"/>
+                              </DataTrigger>
+                            </ControlTemplate.Triggers>
                           </ControlTemplate>
                         </Thumb.Template>
                       </Thumb>
@@ -171,6 +178,8 @@ public static class MacScrollBar
             bar.IsHitTestVisible = false;
             bar.MouseEnter += (_, _) => Show(stay: false);
             bar.MouseLeave += (_, _) => Later();
+            bar.LostMouseCapture += (_, _) => { if (!AlwaysShown && !bar.IsMouseOver) Later(); };
+            bar.AddHandler(Thumb.DragCompletedEvent, new DragCompletedEventHandler((_, _) => { if (!AlwaysShown && !bar.IsMouseOver) Later(); }));
             bar.PreviewMouseLeftButtonDown += (_, e) => Track(bar, e);
             Settle();
         }

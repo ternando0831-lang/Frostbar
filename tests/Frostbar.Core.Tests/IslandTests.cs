@@ -71,6 +71,36 @@ public class IslandTests
         Assert.Equal(IslandShape.Compact, m.At(80).Shape); // it does not open again by itself
     }
 
+    [Fact]
+    public void Pausing_while_open_keeps_it_open_until_closed_or_resumed()
+    {
+        var m = new IslandModel();
+        // Closed: paused counts as nothing.
+        m.SetPlaying("Spotify", playing: false);
+        Assert.Equal(IslandShape.Idle, m.At(0).Shape);
+
+        // Opened while playing, then paused: stays open so the user can resume.
+        m.SetPlaying("Spotify", playing: true);
+        Assert.True(m.Open(10));
+        m.SetPlaying("Spotify", playing: false);
+        var openPaused = m.At(20);
+        Assert.Equal(IslandShape.Open, openPaused.Shape);
+        Assert.Equal("Spotify", openPaused.Main!.Key);
+
+        // Closing while paused clears the paused activity.
+        m.Close();
+        Assert.Equal(IslandShape.Idle, m.At(30).Shape);
+
+        // Resuming while open and then closing returns to compact.
+        m.SetPlaying("Spotify", playing: true);
+        Assert.True(m.Open(40));
+        m.SetPlaying("Spotify", playing: false);
+        Assert.Equal(IslandShape.Open, m.At(50).Shape);
+        m.SetPlaying("Spotify", playing: true);
+        m.Close();
+        Assert.Equal(IslandShape.Compact, m.At(60).Shape);
+    }
+
     [Theory]
     [InlineData(21, 20, true, 20)]
     [InlineData(25, 8, true, 10)]

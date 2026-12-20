@@ -11,6 +11,9 @@ public sealed record MonitorInfo(IntPtr Handle, RECT Bounds, RECT Work, bool Pri
 
 public static class Monitors
 {
+    static volatile MonitorInfo? _lastPrimary;
+    static readonly MonitorInfo Fallback = new(IntPtr.Zero, new RECT(0, 0, 1920, 1080), new RECT(0, 0, 1920, 1080), true, 96, "");
+
     public static List<MonitorInfo> All()
     {
         var list = new List<MonitorInfo>();
@@ -19,6 +22,7 @@ public static class Monitors
             if (Get(m) is { } info) list.Add(info);
             return true;
         }, IntPtr.Zero);
+        if (list.Count > 0) _lastPrimary = list.FirstOrDefault(m => m.Primary) ?? list[0];
         return list;
     }
 
@@ -30,7 +34,17 @@ public static class Monitors
         return new MonitorInfo(m, mi.rcMonitor, mi.rcWork, (mi.dwFlags & 1) != 0, dpi, mi.szDevice);
     }
 
-    public static MonitorInfo Primary() => All().FirstOrDefault(m => m.Primary) ?? All()[0];
+    public static MonitorInfo Primary()
+    {
+        var all = All();
+        var primary = all.FirstOrDefault(m => m.Primary) ?? all.FirstOrDefault();
+        if (primary != null)
+        {
+            _lastPrimary = primary;
+            return primary;
+        }
+        return _lastPrimary ?? Fallback;
+    }
 
     public static MonitorInfo? Of(IntPtr hwnd) => Get(Native.MonitorFromWindow(hwnd, Native.MONITOR_DEFAULTTONEAREST));
 }

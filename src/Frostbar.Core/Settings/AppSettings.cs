@@ -165,10 +165,15 @@ public sealed class MenuBarSettings
     /// <summary>Other apps' tray icons in the bar (ManagedShell, ADR-001). Off: Windows keeps them (Win+B shows them).</summary>
     public bool ShowTrayIcons { get; set; } = true;
     /// <summary>
-    /// Where each tray icon goes (key from TrayKeys → "bar", "overflow" or "hidden", TrayPlaces); one not listed is on
-    /// the bar. The » panel also takes the ones the bar has no room for (MenuBarFit).
+    /// Where each tray icon goes (key from TrayKeys → "bar", "overflow" or "hidden", TrayPlaces); one not listed goes
+    /// where every icon goes (<see cref="TrayIconsDefault"/>). The » panel also takes the ones the bar has no room for (MenuBarFit).
     /// </summary>
     public Dictionary<string, string> TrayIcons { get; set; } = new();
+    /// <summary>
+    /// Where every tray icon goes unless put somewhere on its own, icons seen for the first time too (the page's
+    /// "All Icons" row, 2026-11-16). Settings from before it have none: every icon on the bar, as then.
+    /// </summary>
+    public string TrayIconsDefault { get; set; } = "bar";
     /// <summary>A tray app's balloon also shows as a banner under the bar at the right (stage 2-1); it is in the notification centre either way.</summary>
     public bool TrayBanners { get; set; } = true;
     /// <summary>

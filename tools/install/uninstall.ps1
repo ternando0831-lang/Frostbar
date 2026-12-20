@@ -77,6 +77,7 @@ if (Test-Path $exe) {
   Remove-Item -Recurse -Force $Destination
   Write-Output ('removed ' + $Destination)
 }
+Remove-FrostbarGpuPreference $exe
 
 # 4. Settings, state and logs, when asked.
 if ($RemoveSettings) {

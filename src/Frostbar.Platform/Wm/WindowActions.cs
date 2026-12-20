@@ -18,10 +18,15 @@ public static class WindowActions
     /// foreground thread's input, then SwitchToThisWindow (ported from Bipane's ShellMenu.ForceForeground).
     /// Must run on a thread with a message loop. A minimized window is restored first (<see cref="Restore"/>): an
     /// administrator's window was brought to the front still minimized, unseen, with the keyboard (2026-10-16).
+    /// That restore is the only one sent: it is only posted, so the window still looks minimized for a moment, and a
+    /// second restore (SwitchToThisWindow with Alt+Tab's TRUE restores a minimized window too) reached a maximized
+    /// window after the first had made it maximized again, and put it back at its small size (2026-11-28, Lab S38 and
+    /// restore-maximized: 5 of 6 clicks on the Dock).
     /// </summary>
     public static bool ForceForeground(IntPtr h)
     {
-        if (Native.IsIconic(h)) Restore(h);
+        bool restoring = Native.IsIconic(h);
+        if (restoring) Restore(h);
         if (Native.SetForegroundWindow(h) && Native.GetForegroundWindow() == h) return true;
         IntPtr fg = Native.GetForegroundWindow();
         uint fgThread = Native.GetWindowThreadProcessId(fg, out _), me = Native.GetCurrentThreadId();
@@ -29,19 +34,22 @@ public static class WindowActions
         {
             try { Native.BringWindowToTop(h); Native.SetForegroundWindow(h); }
             finally { Native.AttachThreadInput(me, fgThread, false); }
-            if (Native.GetForegroundWindow() == h) return true;
+            if (Native.GetForegroundWindow() == h) { Log.Debug($"window {h}: to the front through the foreground's input{(restoring ? ", restoring" : "")}"); return true; }
         }
-        Native.SwitchToThisWindow(h, true);
+        Native.SwitchToThisWindow(h, !restoring);
+        Log.Debug($"window {h}: SwitchToThisWindow, the last resort{(restoring ? " (restoring: not restored again)" : "")}");
         return Native.GetForegroundWindow() == h;
     }
 
     /// <summary>
     /// Restores a minimized window without waiting on it. An administrator's window refuses ShowWindowAsync (UIPI: the
     /// call returns false and nothing happens) but takes the window menu's Restore (WM_SYSCOMMAND, SC_RESTORE) and
-    /// restores itself, as from its own menu (elevated-ops, 2026-10-16: back and in front 30 ms later).
+    /// restores itself, as from its own menu (elevated-ops, 2026-10-16: back and in front 30 ms later). A window that is
+    /// not minimized is left as it is: SW_RESTORE takes a maximized window back to its small size (Lab S38, 2026-11-28).
     /// </summary>
     public static void Restore(IntPtr h)
     {
+        if (!Native.IsIconic(h)) return;
         if (!Native.ShowWindowAsync(h, Native.SW_RESTORE)) Native.PostMessage(h, Native.WM_SYSCOMMAND, new IntPtr(Native.SC_RESTORE), IntPtr.Zero);
     }
 
@@ -143,7 +151,7 @@ public static class WindowActions
     {
         var windows = topToBottom.Where(h => !Native.IsHungAppWindow(h)).ToList(); // a synchronous call into it would hold the shell
         if (windows.Count == 0) return;
-        foreach (var h in windows) if (Native.IsIconic(h)) Restore(h);
+        foreach (var h in windows.Skip(1)) if (Native.IsIconic(h)) Restore(h); // the first: by ForceForeground, once (a second restore un-maximizes it)
         ForceForeground(windows[0]);
         if (windows.Count == 1) return;
         Task.Run(() =>

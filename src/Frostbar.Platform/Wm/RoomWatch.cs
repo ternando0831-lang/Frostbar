@@ -50,7 +50,7 @@ public sealed class RoomWatch : IDisposable
 
     void Appeared(IntPtr h)
     {
-        uint thread = Native.GetWindowThreadProcessId(h, out _);
+        uint thread = Native.GetWindowThreadProcessId(h, out uint pid);
         if (_seen.TryGetValue(h, out var known) && known == thread) return;
         if (!WindowList.IsAppWindow(h)) return; // not one yet: owned, a tool window, or still cloaked
         _seen[h] = thread;
@@ -59,12 +59,14 @@ public sealed class RoomWatch : IDisposable
             foreach (var gone in _seen.Keys.Where(w => !Native.IsWindow(w)).ToList()) _seen.Remove(gone);
             _pruneAt = Math.Max(1024, _seen.Count * 2);
         }
-        if (Native.IsZoomed(h) || Native.IsIconic(h) || !_mayMove(h) || Monitors.Of(h) is not { } mon) return;
+        if (Native.IsZoomed(h) || Native.IsIconic(h) || Native.IsHungAppWindow(h) || Native.IsMoreElevatedThanUs(pid)
+            || !_mayMove(h) || Monitors.Of(h) is not { } mon) return;
         bool sizable = (Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64() & WS_THICKFRAME) != 0;
         var f = Native.FrameBounds(h);
         var frame = new ScreenRect(f.Left, f.Top, f.Right, f.Bottom);
         if (WindowRoom.Opening(frame, S(mon.Bounds), S(mon.Work), sizable) is not { } to) return;
         WindowActions.PlaceFrame(h, new RECT(to.Left, to.Top, to.Right, to.Bottom));
+        if (!Native.IsWindow(h)) return;
         Opened++;
         _done.Add((h, frame, to, Environment.TickCount64));
         if (_done.Count > 16) _done.RemoveAt(0);

@@ -68,7 +68,10 @@ foreach ($f in @('uninstall.cmd', 'restore-taskbar.cmd', 'README.txt')) { Copy-I
 Get-ChildItem -Recurse -File $Destination | Unblock-File
 Write-Output ('installed in ' + $Destination)
 
-# 3. A Start menu shortcut (the Dock and the app grid find it there too).
+# 3. Hybrid GPU power-saving preference (so DDA binds to the display-driving iGPU and glass stays visible in screenshots).
+Set-FrostbarGpuPreference $exe
+
+# 4. A Start menu shortcut (the Dock and the app grid find it there too).
 if (-not $NoShortcut) {
   $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Frostbar.lnk'
   $shell = New-Object -ComObject WScript.Shell

@@ -58,6 +58,22 @@ public class DockMotionTests
         Assert.Equal(0.3, DockMotion.Approach(0.3, 1, 0, 0.12)); // no time, no move
     }
 
+    [Fact]
+    public void AnApproachWithTighterSnapSettlesWithoutACoarseJump()
+    {
+        double v = 0, dt = 1 / 60.0;
+        var steps = new List<double>();
+        for (int i = 0; i < 60 && v < 1; i++)
+        {
+            double next = DockMotion.Approach(v, 1, dt, 0.18, snap: 0.002);
+            steps.Add(next - v);
+            v = next;
+        }
+        Assert.Equal(1, v);
+        // The final snap step stays under 0.005 (smooth settle instead of a 1% jump).
+        Assert.True(steps[^1] < 0.005, $"final step {steps[^1]:0.0000}");
+    }
+
     // ---- a spring let go (macOS 27's glass, 2026-10-18) ----
 
     static double Peak(double damping) => Enumerable.Range(0, 1001).Max(i => DockMotion.Spring(i / 1000.0, damping));

@@ -160,7 +160,7 @@ public sealed class SearchWindow : Window
         // below). Over the field only; dark appearance only (light glass stays light).
         _shade = new Border { CornerRadius = new CornerRadius(GlassShape.Search), Child = fieldRow, Background = Shade(t) };
 
-        _divider = new Border { Height = 1, Background = _dim, Opacity = 0.35, Visibility = Visibility.Collapsed };
+        _divider = new Border { Height = 1, Background = _dim, Opacity = 0.25, Margin = new Thickness(16, 0, 16, 0), Visibility = Visibility.Collapsed };
         _scroll = new ScrollViewer
         {
             Content = _list, MaxHeight = MaxListHeight, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
@@ -185,9 +185,15 @@ public sealed class SearchWindow : Window
             if (!Composing) QueryChanged?.Invoke();
         };
         // The IME's text is not the query yet: search once it is committed.
-        TextCompositionManager.AddPreviewTextInputStartHandler(Field, (_, _) => Composing = true);
+        TextCompositionManager.AddPreviewTextInputStartHandler(Field, (_, _) => { Composing = true; _hadComposition = true; });
         TextCompositionManager.AddPreviewTextInputUpdateHandler(Field, (_, e) => Composing = e.TextComposition.CompositionText.Length > 0);
-        TextCompositionManager.AddPreviewTextInputHandler(Field, (_, _) => { Composing = false; Dispatcher.BeginInvoke(() => QueryChanged?.Invoke()); });
+        TextCompositionManager.AddPreviewTextInputHandler(Field, (_, _) =>
+        {
+            if (!Composing && !_hadComposition) return;
+            Composing = false;
+            _hadComposition = false;
+            Dispatcher.BeginInvoke(() => QueryChanged?.Invoke());
+        });
         PreviewKeyDown += OnKey;
 
         _backdrop = new WindowBackdrop(this, m);
@@ -288,6 +294,28 @@ public sealed class SearchWindow : Window
     /// <summary>Fully shown and taking input again.</summary>
     public void ResetFade() => Fades.Reset(this, _backdrop);
 
+    /// <summary>Resets transient fade state after hiding without revealing the layered surface.</summary>
+    public void FinishHiddenFade() => Fades.HideClean(this, _backdrop);
+
+    /// <summary>Collapses the result area and settles layout to empty capsule height before showing.</summary>
+    public void PrepareEmptyCapsule()
+    {
+        Tween.Stop(_scroll, HeightProperty);
+        _scroll.Height = double.NaN;
+        _divider.Visibility = Visibility.Collapsed;
+        _scroll.Visibility = Visibility.Collapsed;
+        Height = double.NaN;
+        Tween.Stop(_buttons, OpacityProperty);
+        _buttonsShown = Field.Text.Length > 0 || Filter != SearchFilter.None;
+        _buttons.Opacity = _buttonsShown ? 1 : 0;
+        if (IsLoaded) UpdateLayout();
+    }
+
+    bool _hadComposition;
+
+    /// <summary>Clears any stale IME composing flag (when the panel opens or closes).</summary>
+    public void ResetComposing() { Composing = false; _hadComposition = false; }
+
     System.Windows.Shapes.Path _glass;
 
     public void SetMaterial(ThemeSnapshot t, Material m)
@@ -364,14 +392,25 @@ public sealed class SearchWindow : Window
             {
                 _list.Children.Add(new TextBlock
                 {
-                    Text = s, FontSize = 11.5, FontWeight = FontWeights.SemiBold, Foreground = _dim,
-                    Margin = new Thickness(10, _list.Children.Count == 0 ? 2 : 10, 10, 3),
+                    Text = s, FontSize = 11, FontWeight = FontWeights.SemiBold, Foreground = _dim,
+                    Margin = new Thickness(12, _list.Children.Count == 0 ? 4 : 10, 12, 4),
                 });
                 last = s;
             }
             var row = Row(r, kindLabel(r), icon(r), glyph(r));
             int index = _rows.Count;
-            row.MouseLeftButtonUp += (_, _) => { Select(index); Note("click " + index); Chosen?.Invoke(r, false); };
+            bool pressed = false;
+            row.MouseLeftButtonDown += (_, e) => { pressed = true; e.Handled = true; };
+            row.MouseLeave += (_, _) => pressed = false;
+            row.MouseLeftButtonUp += (_, e) =>
+            {
+                e.Handled = true;
+                if (!pressed) return;
+                pressed = false;
+                Select(index);
+                Note("click " + index);
+                Chosen?.Invoke(r, false);
+            };
             // The pointer chooses a row only when it moves: WPF also says it entered a row that comes under it at rest.
             row.MouseMove += (_, _) => { if (PointerMoved() && index != _selection) { Select(index, bringIntoView: false); Note("pointer " + index); } };
             _rows.Add((row, r));
@@ -402,6 +441,8 @@ public sealed class SearchWindow : Window
         }
         else
         {
+            SmoothScroll.To(_scroll, 0, animate: false);
+            _scroll.ScrollToTop();
             Select(any ? 0 : -1);
             Note($"show: first of {_rows.Count}{(chosen != null ? $" ({chosen.Kind} {chosen.Target} gone)" : "")}");
         }
@@ -467,7 +508,7 @@ public sealed class SearchWindow : Window
         grid.Children.Add(picture);
         grid.Children.Add(title);
         grid.Children.Add(detail);
-        return new Border { Child = grid, Height = RowHeight, Padding = new Thickness(8, 0, 10, 0), CornerRadius = new CornerRadius(GlassShape.SearchRow), Background = Brushes.Transparent };
+        return new Border { Child = grid, Height = RowHeight, Padding = new Thickness(10, 0, 12, 0), CornerRadius = new CornerRadius(GlassShape.SearchRow), Background = Brushes.Transparent };
     }
 
     readonly Queue<string> _choices = new();
@@ -496,8 +537,16 @@ public sealed class SearchWindow : Window
     {
         row.Background = selected ? _selected : Brushes.Transparent;
         var grid = (Grid)row.Child;
+        if (grid.Children[0] is System.Windows.Shapes.Path glyph)
+        {
+            var ink = selected ? Brushes.White : _dim;
+            if (glyph.Stroke != null) glyph.Stroke = ink;
+            if (glyph.Fill != null) glyph.Fill = ink;
+        }
         ((TextBlock)grid.Children[1]).Foreground = selected ? _selectedText : _text;
-        ((TextBlock)grid.Children[2]).Foreground = selected ? _selectedText : _dim;
+        var detail = (TextBlock)grid.Children[2];
+        detail.Foreground = selected ? _selectedText : _dim;
+        detail.Opacity = selected ? 0.85 : 1.0;
     }
 
     protected override void OnClosed(EventArgs e)

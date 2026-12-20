@@ -8,13 +8,13 @@
 
 ## Features
 
-- **Menu bar** — the front app's name and menus (with keyboard shortcuts for common apps), a clock, Wi-Fi, volume and battery, an input menu, now playing, and an indicator while the microphone or camera is in use. It steps aside over full-screen apps and comes back at the top edge.
-- **Dock** — magnification, running indicators, folder stacks, Trash, thumbnails of minimized windows, progress bars and badges, drag to rearrange. Bottom, left or right; it can hide itself.
+- **Menu bar** — the front app's name and menus (with keyboard shortcuts for common apps), a clock, Wi-Fi, volume and battery, an input menu, now playing, an indicator while the microphone or camera is in use, and per-app or bulk tray icon placement (menu bar, `»` overflow, or hidden). It steps aside over full-screen apps (ignoring click-through overlays) and comes back at the top edge.
+- **Dock** — magnification, genie animation when minimizing and restoring windows, running indicators, folder stacks, Trash, thumbnails of minimized windows, progress bars and badges, drag to rearrange. Bottom, left or right; it can hide itself.
 - **Search** (Alt+Space by default) — apps, files (Windows Search, and [Everything](https://www.voidtools.com/) when it runs), settings, calculations and unit conversions, system actions, clipboard history.
 - **App grid** — pages, rearranging, folders, hidden apps.
 - **Control Center and notification centre** — Wi-Fi, Bluetooth, Focus, brightness, volume, now playing; Windows' notifications grouped by app.
-- **Window overview and hot corners** — every window side by side, a strip of virtual desktops, opened from a screen corner.
-- **Glass** — translucent glass whose rims catch the light, in light and dark.
+- **Window overview, virtual desktops and hot corners** — every window side by side, a strip of virtual desktops, Spaces-style virtual desktop slide transitions, opened from a screen corner.
+- **Glass** — translucent optical glass whose rims catch the light and refract what is behind them, in light and dark, staying visible in screenshots and screen sharing via Desktop Duplication (with automatic fallback where unavailable).
 - **Settings** — a window much like macOS's System Settings, where almost everything can be changed.
 
 ## Requirements

@@ -43,7 +43,7 @@ internal sealed unsafe class LensGpu : IDisposable
         public float Specular, LinePx, Dither, Levels;
         public float RimBend, RimWidth, LightTurn, Inset;
         public float TintR, TintG, TintB, TintA;
-        public float JoinBlend, OthersCount, Pad0, Pad1;
+        public float JoinBlend, OthersCount, EdgeFrost, BodyPresence;
         public fixed float OthersR[8];
         public fixed float Others[32];
     }
@@ -76,7 +76,7 @@ internal sealed unsafe class LensGpu : IDisposable
             float Specular; float LinePx; float Dither; float Levels;
             float RimBend; float RimWidth; float LightTurn; float Inset;
             float4 TintColor;
-            float JoinBlend; float OthersCount; float Pad0; float Pad1;
+            float JoinBlend; float OthersCount; float EdgeFrost; float BodyPresence;
             float4 OthersR[2];
             float4 Others[8];
         };
@@ -128,47 +128,29 @@ internal sealed unsafe class LensGpu : IDisposable
         // The variance (px²) a level through the spline spreads a point by: the tents above it, and the spline's third of a texel².
         float spreadOf(float l) { return 0.5833333 * exp2(2 * l) - 0.25; }
         static const float Five[5] = { 0.0625, 0.25, 0.375, 0.25, 0.0625 };
-        // The frost (Core's LensLook.SigmaPerFrost; Lab's ShaderMirror, which must agree): what is behind spread as a
-        // Gaussian of 0.6 × Frost pixels would, between the two levels of the pyramid whose spreads are either side of
-        // it, by variance (under level 0's own spread: between the picture as it is and level 0 through the spline; at
-        // 0 the picture as it is). Round, and longer along the rim by `along` (what is behind smeared along it): five
-        // taps (1 4 6 4 1) a stride apart add the stride's square to the spread that way, no farther apart than 1.5
-        // sigma (they stay one). In loops: written out, the shader took a second to compile.
-        float3 frost(float2 px, float2 tg, float along)
+        // Smooth isotropic Gaussian-matched frost read from the 16-bit pyramid through a cubic B-spline.
+        float3 frostAt(float2 px, float frostPx)
         {
-            float sigma = 0.6 * Frost, want = sigma * sigma;
-            float stride = min(0.6 * sqrt(along * (along + 2 * Frost)), 1.5 * sigma);
-            // The lower of the two levels (-1: the picture as it is) and how far towards the upper.
+            float sigma = 0.6 * max(frostPx, 0);
+            float want = sigma * sigma;
+            if (want <= 1e-6) return Src.SampleLevel(S, px / SrcSize, 0).rgb;
             float la = -1, f = saturate(want / 0.3333333);
             if (want > 0.3333333)
             {
                 la = clamp(floor(0.5 * log2((want + 0.25) / 0.5833333)), 0, max(Levels - 1, 0));
                 f = saturate((want - spreadOf(la)) / (spreadOf(la + 1) - spreadOf(la)));
             }
-            int taps = stride < 0.5 ? 0 : 2;
-            float3 acc = 0;
-            [loop] for (int k = -taps; k <= taps; k++)
-            {
-                float2 q = px + tg * (stride * k);
-                float3 two[2];
-                [loop] for (int j = 0; j < 2; j++)
-                {
-                    float l = la + j;
-                    if (l < 0) two[j] = Src.SampleLevel(S, q / SrcSize, 0).rgb;
-                    else two[j] = spline(q, l);
-                }
-                acc += lerp(two[0], two[1], f) * (taps == 0 ? 1 : Five[k + 2]);
-            }
-            return acc;
+            float3 c0 = la < 0 ? Src.SampleLevel(S, px / SrcSize, 0).rgb : spline(px, la);
+            float3 c1 = spline(px, la + 1);
+            return lerp(c0, c1, f);
         }
-        static const float3 Only[3] = { float3(1, 0, 0), float3(0, 1, 0), float3(0, 0, 1) };
         static const float3 Luma = float3(0.2126, 0.7152, 0.0722);
-        // The rim's lines (Core's LensLook.LineAt and DarkAt, which must agree) and where across a pixel they are taken.
+        // The rim's feathered specular ribbon (Core's LensLook.LineAt and DarkAt, which must agree) and 4-sample AA grid.
         static const float2 RimSamples[4] = { float2(0.125, 0.375), float2(-0.375, 0.125), float2(-0.125, -0.375), float2(0.375, -0.125) };
         float ridgeAt(float depth, float w, float c0)
         {
-            float q = (c0 - depth) / (0.55 * w);
-            return depth < c0 ? exp(-q * q) : exp(-(depth - c0) / w);
+            float q = (depth - c0) / (0.58 * w);
+            return depth < c0 ? exp(-q * q) : exp(-(depth - c0) / (0.82 * w));
         }
         float darkAt(float depth) { return saturate((1.25 - depth) / 0.75); }
         float3 roll(float3 v) { return v <= 0.8 ? v : 0.8 + 0.2 * (1 - exp(-(v - 0.8) / 0.2)); }
@@ -213,104 +195,239 @@ internal sealed unsafe class LensGpu : IDisposable
                 shapes[t] = a;
             }
             float d = shapes[0];
-            float depth = -d;
-            float u = 1 - saturate(depth / Bezel);
+            float depth = max(0, -d);
+            float2 c = Size * 0.5;
+            float2 halfSize = max(c - Inset, 1.0);
+            float2 lp = p - c;
+            float minHalf = min(halfSize.x, halfSize.y);
+            float rad = min(Radius, minHalf);
+            float W = max(RimWidth, 1.0);
+            float pExp = max(Squeeze, 1.0);
+            float edgeT = saturate(1.0 - depth / W);
             float2 g = float2(shapes[1] - shapes[2], shapes[3] - shapes[4]);
-            float2 n = g / max(length(g), 1e-4);
-            float2 tg = float2(-n.y, n.x);
-            // A dome: what is behind read nearer the middle (larger), squeezed towards the rim, meeting what is outside
-            // at the rim; in the rim's last fifth it reads a little beyond. Without a dome, the old bend at the rim.
-            float bend;
-            if (Magnify > 1)
-                bend = Strength * pow(saturate((u - 0.8) / 0.2), 2) - Bezel * u * (1 - 1 / Magnify) * (1 - pow(u, Squeeze));
-            else bend = Strength * u * u;
-            // The rim's own bend (Core's LensLook.RimBendAt, which must agree): what is behind read farther in, most at the
-            // edge. Its colours do not split (Apple's glass shows none there; split by the dome's 0.12 a bend of 24 DIPs
-            // drew a blue line round the rim, the candidates' photos of 2026-11-10).
-            float rim = 0;
+            float gLen = length(g);
+            float2 n = g / max(gLen, 1e-4);
+            // Smooth saddle-safe normal for LiquidJoin necks (passes smoothly through 0 at the neck centre instead of flipping 180 deg)
+            float2 softN = g * rsqrt(dot(g, g) + 0.14);
+            float gradWeight = smoothstep(0.05, 0.72, gLen);
+
+            // 1. High-order bevel fold refraction (Amir Mushich corner-continuous envelope + capsule radial normal)
+            float2 foldOffs = 0;
             if (RimBend > 0 && RimWidth > 0)
             {
-                float k = saturate(1 - depth / RimWidth);
-                rim = RimBend * k * k;
+                float falloff = pow(edgeT, pExp);
+                if (OthersCount > 0.5)
+                {
+                    foldOffs = -softN * (RimBend * falloff * gradWeight);
+                }
+                else
+                {
+                    float2 t = max(halfSize - abs(lp), 0.0);
+                    float2 u2 = pow(saturate(1.0 - t / W), pExp);
+                    float2 w2 = exp(-t / (W * 0.32)) * pow(saturate((W * 0.89 - t) / (W * 0.41)), 1.6);
+                    float lenUV = pow(pow(u2.x, 2.55) + pow(u2.y, 2.55), 1.0 / 2.55);
+                    float2 sgn = float2(lp.x < 0 ? -1.0 : (lp.x > 0 ? 1.0 : 0.0), lp.y < 0 ? -1.0 : (lp.y > 0 ? 1.0 : 0.0));
+                    float2 boxOffs = -sgn * w2 * rsqrt(dot(w2, w2) + 1e-9) * (lenUV * RimBend);
+
+                    float rounded = smoothstep(0.28, 1.0, rad / max(minHalf, 1.0));
+                    if (rounded > 0.0)
+                    {
+                        float2 axis = max(halfSize - rad, 0.0);
+                        float2 v = lp - clamp(lp, -axis, axis);
+                        float vLen = length(v);
+                        float2 capDir = vLen > 1e-3 ? (-v / vLen) : -n;
+                        // Slightly calmer bend on strongly curved capsule/circle end-caps to prevent tight eyelet loops
+                        float capFalloff = pow(edgeT, pExp + 0.35 * rounded);
+                        float2 capOffs = capDir * (RimBend * lerp(1.0, 0.76, rounded) * capFalloff);
+                        foldOffs = lerp(boxOffs, capOffs, rounded);
+                    }
+                    else
+                    {
+                        foldOffs = boxOffs;
+                    }
+                }
             }
-            float along = Smear * smoothstep(0.55, 1, u);
-            float2 at = Origin + p;
-            // The colours split along the dome's bend; under a quarter of a pixel of it nothing shows (one reading), coming in to half a pixel.
-            float split = Dispersion * smoothstep(0.25, 0.5, abs(bend) * Dispersion);
-            int parts = abs(bend) * split > 0.001 ? 3 : 1;
-            float3 col = 0;
-            [loop] for (int ch = 0; ch < parts; ch++)
+
+            // 2. Subtle convex lens core magnification (VaneAILab style), fading smoothly to 0 at the rim
+            float2 coreOffs = 0;
+            if (Magnify > 1.0 && OthersCount < 0.5)
             {
-                float3 part = frost(at + n * (bend * (parts == 1 ? 1 : 1 + split * (1 - ch)) - rim), tg, along);
-                col += parts == 1 ? part : part * Only[ch];
+                float edgeFade = 1.0 - edgeT * edgeT * edgeT;
+                coreOffs = -lp * ((1.0 - 1.0 / Magnify) * edgeFade);
             }
+            float2 dispVec = foldOffs + coreOffs;
+
+            // 3. Tight 3–5px edge-clarified optical chamfer + crisp prism RGB dispersion
+            float bevelClear = smoothstep(0.74, 0.93, edgeT);
+            float localFrost = Frost * lerp(1.0, EdgeFrost, bevelClear);
+            float2 chromaVec = dispVec * Dispersion;
+            float chromaWeight = smoothstep(0.10, 0.34, length(chromaVec));
+            float2 at = Origin + p;
+            float3 col;
+            if (chromaWeight > 0.001)
+            {
+                float2 cw = chromaVec * chromaWeight;
+                float3 cG = frostAt(at + dispVec, localFrost);
+                float cR = frostAt(at + dispVec + cw, localFrost).r;
+                float cB = frostAt(at + dispVec - cw, localFrost).b;
+                col = float3(cR, cG.g, cB);
+            }
+            else
+            {
+                col = frostAt(at + dispVec, localFrost);
+            }
+
+            // Crisp chamfer chroma lift & chroma-gated clarity: colorful wallpaper edges shimmer through the outer 3–5px
+            // glass bevel, while achromatic pure-white / pure-black backdrops stay 100% free of wide halo bands.
+            float bevelChroma = smoothstep(0.76, 0.95, edgeT) * BodyPresence;
+            float effSat = Saturation + 0.22 * bevelChroma;
             float l = dot(col, Luma);
-            col = max(0, lerp(l.xxx, col, Saturation));
+            col = max(0, lerp(l.xxx, col, effSat));
             col = 0.5 + (col - 0.5) * Contrast;
-            // Rolled off above 0.8 by Roll (1; less on a plate part of the way in: at 0 what is behind is left as it is).
             float3 gained = max(0, col) * Gain;
             col = lerp(gained, roll(gained), Roll);
-            // Dark glass holds the bright down (its hue kept); light glass raises the dark.
+            float3 rawTone = col;
+            float rawSat = max(max(rawTone.r, rawTone.g), rawTone.b) - min(min(rawTone.r, rawTone.g), rawTone.b);
             float lc = max(dot(col, Luma), 1e-3);
             if (Dark > 0.5) { if (lc > Knee) col *= (Knee + (lc - Knee) * Slope) / lc; }
             else
             {
                 if (lc < Knee) col += (Knee - (Knee - lc) * Slope) - lc;
-                // And holds its brightest a little under white: over a white window it stays a surface.
                 float lt = max(dot(col, Luma), 1e-3);
                 if (lt > Top) col *= (Top + (lt - Top) * TopSlope) / lt;
             }
-            // What lies just outside the rim (a level coarser): the band's light and the dark line's.
-            float3 env = (Fresnel > 0 || Contact > 0) ? Pyr.SampleLevel(S, (at + n * EnvOffset) / SrcSize, min(Lod, max(Levels - 1, 0))).rgb : 0;
-            // The band inside the rim, lit by what is around it (its hue at full brightness, half way to white), more on
-            // the top and bottom rims (Apple's own glass: lit from above, the bottom catching it again).
-            // Where the light falls from (Core's LensLook.TurnedY, which must agree): the rim's normal turned by LightTurn (0 at
-            // rest: lit from above); a plate coming by its lens has its light travel round its rim.
+            float chromaRelief = smoothstep(0.10, 0.34, rawSat) * bevelChroma * 0.38;
+            if (chromaRelief > 0.001)
+            {
+                float3 crystalCol = rawTone;
+                if (Dark < 0.5)
+                {
+                    float clt = max(dot(crystalCol, Luma), 1e-3);
+                    if (clt > Top) crystalCol *= (Top + (clt - Top) * TopSlope) / clt;
+                }
+                col = lerp(col, crystalCol, chromaRelief);
+            }
+
+            // Rotated diagonal key light (top-left (-0.622, -0.783) and opposite bounce)
             float turnS, turnC;
             sincos(LightTurn, turnS, turnC);
-            float ny = n.x * turnS + n.y * turnC;
-            float vert = min(1, abs(ny));
-            if (Fresnel > 0)
+            float2 baseA = float2(-0.622, -0.783);
+            float2 rotA = float2(baseA.x * turnC - baseA.y * turnS, baseA.x * turnS + baseA.y * turnC);
+            float2 rotB = -rotA;
+
+            // 4. Crystalline cool optical body, smooth thickness absorption & VaneAILab 3D convex dome shading
+            if (BodyPresence > 0.0)
             {
-                float top = max(max(env.r, env.g), max(env.b, 0.05));
-                float3 lightIn = 0.5 + 0.5 * env / top;
-                float facing = pow(vert, 2.2);
-                float band = Fresnel * exp(-max(0, depth - 1) / max(FresnelWidth, 1)) * saturate(depth - 0.5) * (0.55 + 0.45 * facing);
-                col = lerp(col, lightIn, band);
+                float edgeDecay = exp(-depth / max(FresnelWidth * 1.15, 1.0));
+                float innerFade = smoothstep(0.0, 1.5, depth);
+                // Cool crystal optical headroom on very bright backdrops so white specular gleams cleanly on pure white
+                if (Dark < 0.5)
+                {
+                    float brightBody = smoothstep(0.76, 0.94, dot(col, Luma));
+                    col = lerp(col, col * float3(0.945, 0.975, 1.00), brightBody * 0.65 * BodyPresence);
+                }
+                float veil = (Dark > 0.5 ? (0.005 + 0.010 * edgeDecay) : (0.012 + 0.010 * edgeDecay)) * BodyPresence;
+                col = lerp(col, float3(0.94, 0.975, 1.0), veil);
+                float absorb = (Dark > 0.5 ? 0.024 : 0.026) * edgeDecay * innerFade * BodyPresence;
+                col *= (1.0 - absorb);
+                if (OthersCount < 0.5)
+                {
+                    float2 np = lp / halfSize;
+                    float sheenProj = np.x * (-rotA.x) + np.y * (-rotA.y); // -1 at top-left, +1 at bottom-right
+                    // Crisp luminous top-left convex dome sheen
+                    float topSheen = smoothstep(0.32, -0.92, sheenProj) * (1.0 - edgeT * 0.45);
+                    col = lerp(col, float3(0.995, 0.998, 1.0), topSheen * (Dark > 0.5 ? 0.036 : 0.14) * BodyPresence);
+                    // Cool ice-blue lower-right convex dome depth curvature (sculptural 3D glass volume on pure white)
+                    float lowDepth = smoothstep(-0.15, 0.88, sheenProj) * (1.0 - pow(edgeT, 3.0)) * innerFade;
+                    col = lerp(col, col * float3(0.90, 0.938, 0.988), lowDepth * (Dark > 0.5 ? 0.25 : 0.58) * BodyPresence);
+                }
             }
-            // The rim as Apple's own glass shows it (Core's LensLook.Rim and AtRim, which must agree; HIG Materials'
-            // regular glass measured, 2026-11-06): just inside the edge a bright line, what is there lifted towards white,
-            // most on the top rim (0.82 of it on the bottom, 0.4 on the sides); the edge's own pixel a dark line, the
-            // darker of the glass and what is outside it kept to ContactKeeps. Before, the edge was only lit by what is
-            // around it, +10 of 255 over a dark wallpaper where Apple's is +117, and had no dark line.
-            // The two lines are under a pixel wide: taken at four points across the pixel (Core's RimSamples), each made
-            // as strong as one point gives it on a straight rim. At the middle alone they stepped a pixel at a time along
-            // a rounded corner (2026-11-08, the user's "ギザギザを直す").
-            if (Specular > 0 || Contact > 0)
+
+            // Use saddle-safe normal when joined so neck center has zero discontinuity
+            float2 effN = OthersCount > 0.5 ? softN : n;
+            float effGrad = OthersCount > 0.5 ? gradWeight : 1.0;
+
+            // Outer environment sample for backdrop-harmonised caustic glow & bright-bg crystal contour
+            float3 env = (Fresnel > 0 || Specular > 0 || Contact > 0 || (Dark < 0.5 && BodyPresence > 0))
+                ? Pyr.SampleLevel(S, (at + effN * EnvOffset) / SrcSize, min(Lod, max(Levels - 1, 0))).rgb : 0;
+            float envLuma = dot(env, Luma);
+            float envMax = max(max(env.r, env.g), env.b);
+            float envMin = min(min(env.r, env.g), env.b);
+            float envSat = envMax - envMin;
+
+            // 5. Tight optical caustic bounce inside top-left & bottom-right rims (inset from sdf=0 for clean AA)
+            if (Fresnel > 0.0)
             {
-                float lit = 0.4 + (ny < 0 ? 0.6 : 0.42) * vert * vert * vert;
-                float w = max(LinePx, 0.5), c0 = 1 + 0.5 * w;
-                float ridge = 0, dark = 0, ridgeStraight = 0, darkStraight = 0; // not "line": a keyword in HLSL
+                float dirA = pow(saturate(dot(effN, rotA)), 2.4);
+                float dirB = pow(saturate(dot(effN, rotB)), 2.6) * 0.80;
+                float band = exp(-max(0.0, depth - 1.35) / max(FresnelWidth, 1.0)) * smoothstep(0.30, 1.35, depth);
+                // On achromatic pure white under dark glass, suppress broad grey halo; keep bright crisp bounce on colour & light glass
+                float whiteSuppress = Dark > 0.5 ? lerp(1.0, 0.22, smoothstep(0.65, 0.95, envLuma) * (1.0 - smoothstep(0.04, 0.22, envSat))) : 1.0;
+                float3 causticCol = lerp(env * 1.28, Dark > 0.5 ? float3(0.94, 0.985, 1.0) : float3(0.88, 0.97, 1.0), Dark > 0.5 ? 0.22 : 0.55);
+                float envGain = lerp(0.22, 1.0, smoothstep(0.03, 0.35, envMax));
+                col += causticCol * (Fresnel * envGain * whiteSuppress * effGrad * band * (dirA + dirB));
+            }
+
+            // 6. Razor-crisp ~1px feathered diagonal-corner specular edge inset from outer AA boundary (4-sample RGSS)
+            float gNorm = max(gLen, 0.5);
+            if (Specular > 0.0 || Contact > 0.0 || (Dark < 0.5 && BodyPresence > 0.0))
+            {
+                float w = max(LinePx, 0.50), c0 = 1.18 + 0.28 * w;
+                float ridge = 0, dark = 0, ridgeStraight = 0, darkStraight = 0;
+                float invG = OthersCount > 0.5 ? (1.0 / gNorm) : 1.0;
                 [unroll] for (int k = 0; k < 4; k++)
                 {
-                    float ds = -shapes[5 + k];
+                    float ds = -shapes[5 + k] * invG;
                     ridge += ridgeAt(ds, w, c0);
                     dark += darkAt(ds);
                     ridgeStraight += ridgeAt(c0 + RimSamples[k].y, w, c0);
                     darkStraight += darkAt(0.5 + RimSamples[k].y);
                 }
-                col = lerp(col, 1, saturate(Specular * lit * min(1, ridge / ridgeStraight)));
-                col = lerp(col, min(col, env) * 0.58, Contact * min(1, dark / darkStraight));
+                float rimMask = min(1.0, ridge / max(ridgeStraight, 1e-4));
+                float edgeMask = min(1.0, dark / max(darkStraight, 1e-4));
+
+                float ndA = saturate(dot(effN, rotA));
+                float ndB = saturate(dot(effN, rotB));
+                if (Dark < 0.5 && BodyPresence > 0.0)
+                {
+                    float brightBg = smoothstep(0.65, 0.94, envLuma);
+                    float shadowSide = 1.0 - saturate(ndA * 1.15 + ndB * 0.65);
+                    float whisper = brightBg * (0.04 + 0.16 * shadowSide) * rimMask * effGrad * BodyPresence;
+                    col = lerp(col, col * float3(0.82, 0.88, 0.96), whisper);
+                }
+                if (Specular > 0.0)
+                {
+                    float angWeight = pow(ndA, 3.0) + 0.70 * pow(ndB, 3.4);
+                    float cornerBias = 1.0;
+                    if (OthersCount < 0.5)
+                    {
+                        float2 np = lp / halfSize;
+                        float diag = abs(dot(np, rotA * 0.72));
+                        cornerBias = 0.28 + 0.72 * smoothstep(0.06, 0.84, diag);
+                    }
+                    float lit = 0.09 + 0.91 * angWeight * cornerBias;
+                    float localBright = max(dot(col, Luma), envLuma);
+                    float adapt = Dark > 0.5 ? lerp(0.74, 1.0, smoothstep(0.04, 0.45, localBright)) : 1.0;
+                    float specAmt = saturate(Specular * lit * adapt * rimMask * effGrad);
+                    float3 envTint = envMax > 0.04 ? (env / envMax) : float3(0.94, 0.97, 1.0);
+                    float3 specCol = lerp(float3(1.0, 1.0, 1.0), envTint, 0.10);
+                    col = col + (specCol - col) * specAmt;
+                }
+                if (Contact > 0.0)
+                {
+                    col = lerp(col, min(col, env) * 0.58, Contact * edgeMask);
+                }
             }
-            // Half an 8-bit level of noise either way (interleaved gradient noise): the frost's slow gradients on dark
-            // glass do not step. None on a plate that is not there yet (Dither comes with its presence).
-            col += (frac(52.9829189 * frac(dot(i.pos.xy, float2(0.06711056, 0.00583715)))) - 0.5) * Dither / 255;
-            // Joined with its neighbours (Core's LensJoin): the plate has no clip of its own then, so the lens draws its
-            // tint and its silhouette, the part of the joined shape nearer this plate than any neighbour (each draws its own).
+            // Screen-space interleaved gradient noise so joined plates share identical phase across their seam
+            col += (frac(52.9829189 * frac(dot(at, float2(0.06711056, 0.00583715)))) - 0.5) * Dither / 255;
+            // Joined with its neighbours (Core's LensJoin): 4x RGSS gradient-normalised coverage eliminates circular arc stepping.
             if (Inset > 0)
             {
                 col = lerp(col, TintColor.rgb, TintColor.a);
-                float alpha = saturate(0.5 - d) * mine;
+                float cov = 0;
+                [unroll] for (int k = 0; k < 4; k++)
+                    cov += smoothstep(0.58 * gNorm, -0.58 * gNorm, shapes[5 + k]);
+                float alpha = (cov * 0.25) * mine;
                 return float4(saturate(col) * alpha, alpha);
             }
             return float4(saturate(col), 1);
@@ -334,7 +451,7 @@ internal sealed unsafe class LensGpu : IDisposable
     });
 
     readonly SurfaceFactory _f;
-    readonly IntPtr _vs, _ps, _down, _sampler, _constants;
+    IntPtr _vs, _ps, _down, _sampler, _constants;
     IntPtr _screen, _screenView;
 
     // The smooth pyramid under the picture (2026-11-10): half the picture's size and down, 16 bits a channel (8 bits
@@ -361,21 +478,29 @@ internal sealed unsafe class LensGpu : IDisposable
         var (vsCode, psCode, downCode) = Compiled.Result;
         IntPtr device = f.Device;
         var dv = *(void***)device;
-        IntPtr shader;
-        fixed (byte* p = vsCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[12])(device, p, (nuint)vsCode.Length, IntPtr.Zero, &shader)); // CreateVertexShader
-        _vs = shader;
-        fixed (byte* p = psCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[15])(device, p, (nuint)psCode.Length, IntPtr.Zero, &shader)); // CreatePixelShader
-        _ps = shader;
-        fixed (byte* p = downCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[15])(device, p, (nuint)downCode.Length, IntPtr.Zero, &shader)); // CreatePixelShader
-        _down = shader;
-        var sd = new SamplerDesc { Filter = 0x15 /*MIN_MAG_MIP_LINEAR*/, AddressU = 3, AddressV = 3, AddressW = 3 /*CLAMP*/, MaxAnisotropy = 1, ComparisonFunc = 1 /*NEVER*/, MaxLod = float.MaxValue };
-        IntPtr sampler;
-        Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, SamplerDesc*, IntPtr*, int>)dv[23])(device, &sd, &sampler)); // CreateSamplerState
-        _sampler = sampler;
-        var bd = new BufferDesc { ByteWidth = (uint)sizeof(Constants), BindFlags = 0x4 /*CONSTANT_BUFFER*/ };
-        IntPtr buffer;
-        Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, BufferDesc*, IntPtr, IntPtr*, int>)dv[3])(device, &bd, IntPtr.Zero, &buffer)); // CreateBuffer
-        _constants = buffer;
+        try
+        {
+            IntPtr shader;
+            fixed (byte* p = vsCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[12])(device, p, (nuint)vsCode.Length, IntPtr.Zero, &shader)); // CreateVertexShader
+            _vs = shader;
+            fixed (byte* p = psCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[15])(device, p, (nuint)psCode.Length, IntPtr.Zero, &shader)); // CreatePixelShader
+            _ps = shader;
+            fixed (byte* p = downCode) Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, byte*, nuint, IntPtr, IntPtr*, int>)dv[15])(device, p, (nuint)downCode.Length, IntPtr.Zero, &shader)); // CreatePixelShader
+            _down = shader;
+            var sd = new SamplerDesc { Filter = 0x15 /*MIN_MAG_MIP_LINEAR*/, AddressU = 3, AddressV = 3, AddressW = 3 /*CLAMP*/, MaxAnisotropy = 1, ComparisonFunc = 1 /*NEVER*/, MaxLod = float.MaxValue };
+            IntPtr sampler;
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, SamplerDesc*, IntPtr*, int>)dv[23])(device, &sd, &sampler)); // CreateSamplerState
+            _sampler = sampler;
+            var bd = new BufferDesc { ByteWidth = (uint)sizeof(Constants), BindFlags = 0x4 /*CONSTANT_BUFFER*/ };
+            IntPtr buffer;
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged<IntPtr, BufferDesc*, IntPtr, IntPtr*, int>)dv[3])(device, &bd, IntPtr.Zero, &buffer)); // CreateBuffer
+            _constants = buffer;
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     static byte[] Compile(string entry, string target)
@@ -456,9 +581,11 @@ internal sealed unsafe class LensGpu : IDisposable
             var all = new Box { Right = (uint)Width, Bottom = (uint)Height, Back = 1 };
             copy(_f.Context, _screen, 0, 0, 0, 0, frame, 0, &all);
             _staleAll = true;
+            Ready = true;
         }
         else
         {
+            bool copied = false;
             foreach (var r in changed)
             {
                 int l = Math.Max(0, r.Left), t = Math.Max(0, r.Top), rr = Math.Min(Width, r.Right), b = Math.Min(Height, r.Bottom);
@@ -466,9 +593,10 @@ internal sealed unsafe class LensGpu : IDisposable
                 var box = new Box { Left = (uint)l, Top = (uint)t, Right = (uint)rr, Bottom = (uint)b, Back = 1 };
                 copy(_f.Context, _screen, 0, (uint)l, (uint)t, 0, frame, 0, &box);
                 if (_stale.Count < 16) _stale.Add(new ScreenRect(l, t, rr, b)); else _staleAll = true;
+                copied = true;
             }
+            if (copied) Ready = true;
         }
-        Ready = true;
     }
 
     /// <summary>
@@ -480,6 +608,14 @@ internal sealed unsafe class LensGpu : IDisposable
     {
         if (_pyramid == IntPtr.Zero || !_staleAll && _stale.Count == 0) return;
         if (_staleAll) { _stale.Clear(); _stale.Add(new ScreenRect(0, 0, Width, Height)); }
+        int count = _stale.Count;
+        if (count == 0) { _staleAll = false; return; }
+        Span<int> ls = stackalloc int[count], ts = stackalloc int[count], rs = stackalloc int[count], bs = stackalloc int[count];
+        for (int i = 0; i < count; i++)
+        {
+            var r = _stale[i];
+            ls[i] = r.Left; ts[i] = r.Top; rs[i] = r.Right; bs[i] = r.Bottom;
+        }
         IntPtr context = _f.Context;
         var cv = *(void***)context;
         IntPtr samp = _sampler, cb = _constants, none = IntPtr.Zero;
@@ -489,29 +625,37 @@ internal sealed unsafe class LensGpu : IDisposable
         ((delegate* unmanaged<IntPtr, IntPtr, IntPtr*, uint, void>)cv[9])(context, _down, null, 0); // PSSetShader
         ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[10])(context, 0, 1, &samp); // PSSetSamplers
         ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[16])(context, 0, 1, &cb); // PSSetConstantBuffers
-        foreach (var r in _stale)
+        int sw = Width, sh = Height;
+        // Level outside, rectangles inside: every rectangle's level k - 1 finishes before level k reads across their border.
+        for (int k = 0; k < _levels; k++)
         {
-            int l = r.Left, t = r.Top, rr = r.Right, b = r.Bottom, sw = Width, sh = Height;
-            for (int k = 0; k < _levels; k++)
+            int dw = _levelW[k], dh = _levelH[k];
+            bool any = false;
+            for (int i = 0; i < count; i++)
             {
-                int dw = _levelW[k], dh = _levelH[k];
-                l = Math.Max(0, l / 2 - 1);
-                t = Math.Max(0, t / 2 - 1);
-                rr = Math.Min(dw, (rr + 1) / 2 + 1);
-                b = Math.Min(dh, (b + 1) / 2 + 1);
-                if (rr <= l || b <= t) break;
-                var c = new Constants { SizeX = dw, SizeY = dh, SrcW = sw, SrcH = sh };
-                ((delegate* unmanaged<IntPtr, IntPtr, uint, IntPtr, Constants*, uint, uint, void>)cv[48])(context, _constants, 0, IntPtr.Zero, &c, 0, 0); // UpdateSubresource
-                var vp = new Viewport { X = l, Y = t, W = rr - l, H = b - t, MaxDepth = 1 };
-                IntPtr target = _levelTarget[k], from = k == 0 ? _screenView : _levelView[k - 1];
-                ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[8])(context, 0, 1, &none); // PSSetShaderResources: the last level read is this one's target next
-                ((delegate* unmanaged<IntPtr, uint, IntPtr*, IntPtr, void>)cv[33])(context, 1, &target, IntPtr.Zero); // OMSetRenderTargets
-                ((delegate* unmanaged<IntPtr, uint, Viewport*, void>)cv[44])(context, 1, &vp); // RSSetViewports
-                ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[8])(context, 0, 1, &from); // PSSetShaderResources
-                ((delegate* unmanaged<IntPtr, uint, uint, void>)cv[13])(context, 3, 0); // Draw
-                sw = dw;
-                sh = dh;
+                if (rs[i] <= ls[i] || bs[i] <= ts[i]) continue;
+                ls[i] = Math.Max(0, ls[i] / 2 - 1);
+                ts[i] = Math.Max(0, ts[i] / 2 - 1);
+                rs[i] = Math.Min(dw, (rs[i] + 1) / 2 + 1);
+                bs[i] = Math.Min(dh, (bs[i] + 1) / 2 + 1);
+                if (rs[i] > ls[i] && bs[i] > ts[i]) any = true;
             }
+            if (!any) break;
+            var c = new Constants { SizeX = dw, SizeY = dh, SrcW = sw, SrcH = sh };
+            ((delegate* unmanaged<IntPtr, IntPtr, uint, IntPtr, Constants*, uint, uint, void>)cv[48])(context, _constants, 0, IntPtr.Zero, &c, 0, 0); // UpdateSubresource
+            IntPtr target = _levelTarget[k], from = k == 0 ? _screenView : _levelView[k - 1];
+            ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[8])(context, 0, 1, &none); // PSSetShaderResources: the last level read is this one's target next
+            ((delegate* unmanaged<IntPtr, uint, IntPtr*, IntPtr, void>)cv[33])(context, 1, &target, IntPtr.Zero); // OMSetRenderTargets
+            ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[8])(context, 0, 1, &from); // PSSetShaderResources
+            for (int i = 0; i < count; i++)
+            {
+                if (rs[i] <= ls[i] || bs[i] <= ts[i]) continue;
+                var vp = new Viewport { X = ls[i], Y = ts[i], W = rs[i] - ls[i], H = bs[i] - ts[i], MaxDepth = 1 };
+                ((delegate* unmanaged<IntPtr, uint, Viewport*, void>)cv[44])(context, 1, &vp); // RSSetViewports
+                ((delegate* unmanaged<IntPtr, uint, uint, void>)cv[13])(context, 3, 0); // Draw
+            }
+            sw = dw;
+            sh = dh;
         }
         ((delegate* unmanaged<IntPtr, uint, IntPtr*, IntPtr, void>)cv[33])(context, 0, null, IntPtr.Zero); // OMSetRenderTargets
         ((delegate* unmanaged<IntPtr, uint, uint, IntPtr*, void>)cv[8])(context, 0, 1, &none); // PSSetShaderResources
@@ -662,6 +806,7 @@ internal sealed unsafe class LensGpu : IDisposable
             Top = look.Top > 0 ? look.Top : 1, TopSlope = look.TopSlope > 0 ? look.TopSlope : 1, Contact = look.Contact,
             Roll = look.Roll, Specular = look.Specular, LinePx = look.LinePx, Dither = look.Dither, Levels = _levels,
             RimBend = look.RimBend, RimWidth = look.RimWidth, LightTurn = look.LightTurn,
+            EdgeFrost = look.EdgeFrost, BodyPresence = look.BodyPresence,
         };
         // Joined with its neighbours (Core's LensJoin): the plate lies Margin inside the drawn area; its tint is drawn here.
         if (join != null)
@@ -763,14 +908,18 @@ internal sealed unsafe class LensGpu : IDisposable
         if (_pyramid != IntPtr.Zero) { Marshal.Release(_pyramid); _pyramid = IntPtr.Zero; }
         if (_screenView != IntPtr.Zero) { Marshal.Release(_screenView); _screenView = IntPtr.Zero; }
         if (_screen != IntPtr.Zero) { Marshal.Release(_screen); _screen = IntPtr.Zero; }
+        if (_toneStaging != IntPtr.Zero) { Marshal.Release(_toneStaging); _toneStaging = IntPtr.Zero; }
+        _toneW = _toneH = 0;
         Width = Height = 0;
     }
 
     public void Dispose()
     {
         ReleaseScreen();
-        if (_toneStaging != IntPtr.Zero) { Marshal.Release(_toneStaging); _toneStaging = IntPtr.Zero; }
-        foreach (var p in new[] { _constants, _sampler, _down, _ps, _vs })
-            if (p != IntPtr.Zero) Marshal.Release(p);
+        if (_constants != IntPtr.Zero) { Marshal.Release(_constants); _constants = IntPtr.Zero; }
+        if (_sampler != IntPtr.Zero) { Marshal.Release(_sampler); _sampler = IntPtr.Zero; }
+        if (_down != IntPtr.Zero) { Marshal.Release(_down); _down = IntPtr.Zero; }
+        if (_ps != IntPtr.Zero) { Marshal.Release(_ps); _ps = IntPtr.Zero; }
+        if (_vs != IntPtr.Zero) { Marshal.Release(_vs); _vs = IntPtr.Zero; }
     }
 }

@@ -1,5 +1,7 @@
 using System.Windows;
 using System.Windows.Interop;
+using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using Frostbar.App.Dock;
 using Frostbar.App.MenuBar;
@@ -34,6 +36,8 @@ public sealed class IslandHost : IDisposable
     bool? _focusWas;
     int? _batteryWas;
     string? _outputWas;
+    BitmapSource? _artCached;
+    Color _tintCached;
     bool _disposed;
 
     // A spec's own: what plays (app id, title, artist; null: nothing), the apps progressing.
@@ -44,6 +48,12 @@ public sealed class IslandHost : IDisposable
     public Dictionary<string, int> Counts { get; } = new();
 
     public IslandWindow Window => _window;
+
+    /// <summary>True while the island is open or hovered so an auto-hiding menu bar stays down.</summary>
+    public bool HoldingBar => _window.IsVisible && (_window.Shape == IslandShape.Open || _window.IsMouseOver);
+
+    /// <summary>Raised when the island stops holding the menu bar down (closed or pointer left).</summary>
+    public event Action? HoldReleased;
 
     public IslandHost(Dispatcher ui, Func<Strings> strings, bool spec)
     {
@@ -61,7 +71,8 @@ public sealed class IslandHost : IDisposable
         }, ui);
         _leave.Stop();
         _window.Clicked += OnClicked;
-        _window.PointerLeft += () => _leave.Start();
+        _window.PointerEntered += () => _leave.Stop();
+        _window.PointerLeft += () => { _leave.Stop(); _leave.Start(); if (!HoldingBar) HoldReleased?.Invoke(); };
         _window.Pressed += OnPressed;
         if (!spec) _unwatchFocus = FocusSessions.Watch(() => ui.BeginInvoke(OnFocus));
     }
@@ -84,6 +95,7 @@ public sealed class IslandHost : IDisposable
             bar.Battery.Changed += OnBattery;
             bar.Audio.Changed += OnOutput;
             bar.ServicesStarted += OnServices;
+            bar.FocusChanged += OnFocus;
             if (bar.Media != null) bar.Media.Changed += OnMedia;
             if (dock != null) dock.ProgressChanged += OnProgress;
             _batteryWas ??= bar.Battery.Present ? bar.Battery.Percent : null;
@@ -127,6 +139,7 @@ public sealed class IslandHost : IDisposable
             bar.Battery.Changed -= OnBattery;
             bar.Audio.Changed -= OnOutput;
             bar.ServicesStarted -= OnServices;
+            bar.FocusChanged -= OnFocus;
             if (bar.Media != null) bar.Media.Changed -= OnMedia;
         }
         if (_dock != null) _dock.ProgressChanged -= OnProgress;
@@ -150,7 +163,11 @@ public sealed class IslandHost : IDisposable
         if (_disposed) return;
         bool shown = _bar?.Window.IsVisible == true;
         if (shown && !_window.IsVisible) _window.Show();
-        else if (!shown && _window.IsVisible) _window.Hide();
+        else if (!shown)
+        {
+            if (_window.Shape == IslandShape.Open) Close();
+            if (_window.IsVisible) _window.Hide();
+        }
         if (shown) _ui.BeginInvoke(DispatcherPriority.Background, Raise);
     }
 
@@ -179,8 +196,9 @@ public sealed class IslandHost : IDisposable
     void OnMedia()
     {
         var now = _spec ? null : _bar?.Media?.Current;
+        string? appId = _spec ? _specPlaying?.app : now?.AppId;
         bool playing = _spec ? _specPlaying is { playing: true } : now is { Playing: true };
-        _model.SetPlaying(playing ? (_spec ? _specPlaying!.Value.app : now!.AppId) : null);
+        _model.SetPlaying(appId, playing);
         Refresh();
     }
 
@@ -259,7 +277,7 @@ public sealed class IslandHost : IDisposable
         {
             if (_spec && _specPlaying is { } sp) return new IslandLive(IslandKind.Playing, a.Key, null, IslandWindow.TintOf(null), 0, sp.title, sp.artist, sp.playing);
             var now = _bar?.Media?.Current;
-            return new IslandLive(IslandKind.Playing, a.Key, now?.Art, IslandWindow.TintOf(now?.Art), 0, now?.Title ?? "", now?.Artist ?? "", now?.Playing == true);
+            return new IslandLive(IslandKind.Playing, a.Key, now?.Art, TintOf(now?.Art), 0, now?.Title ?? "", now?.Artist ?? "", now?.Playing == true);
         }
         var p = (_spec ? _specProgress : _dock?.Progressing ?? []).FirstOrDefault(x => x.Key == a.Key);
         if (p == null) return null;
@@ -287,6 +305,7 @@ public sealed class IslandHost : IDisposable
         _leave.Stop();
         _model.Close();
         Refresh();
+        if (!HoldingBar) HoldReleased?.Invoke();
     }
 
     void OnPressed(string what)
@@ -377,10 +396,19 @@ public sealed class IslandHost : IDisposable
         };
     }
 
+    Color TintOf(BitmapSource? art)
+    {
+        if (art == null) { _artCached = null; return IslandWindow.TintOf(null); }
+        if (ReferenceEquals(art, _artCached)) return _tintCached;
+        _artCached = art;
+        return _tintCached = IslandWindow.TintOf(art);
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        _artCached = null;
         Detach();
         _unwatchFocus?.Invoke();
         _timer.Stop();

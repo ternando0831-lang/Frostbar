@@ -50,12 +50,18 @@ public sealed class MenuBarPeek
     public bool Shown => _shown;
     /// <summary>The bar waits at the top edge (a full-screen app, or the bar hiding always: stage 5-1).</summary>
     public bool Waiting => _on;
+    /// <summary>Extra condition keeping the bar down (e.g. an open or hovered Dynamic Island).</summary>
+    public Func<bool>? KeepDown { get; set; }
+    /// <summary>Called when an external <see cref="KeepDown"/> holder lets go so the peek looks again without waiting for input.</summary>
+    public void ReleaseHold() { if (_held) { _held = false; _lastInput = 0; } }
     /// <summary>The bar came down or went (UI thread): what stands under it moves.</summary>
     public event Action? ShownChanged;
 
     /// <summary>A full-screen app on <paramref name="mon"/>: the bar goes out of sight and waits at the top edge.</summary>
     public void Start(MonitorInfo mon)
     {
+        _bar.Window.ResetFade();
+        PutBack(_bar.Window);
         (_left, _top, _right, _bottom) = (mon.Bounds.Left, mon.Bounds.Top, mon.Bounds.Right, mon.Bounds.Bottom);
         _bar.Menus.Close();
         _bar.Window.Hide();
@@ -171,7 +177,7 @@ public sealed class MenuBarPeek
         if (!_on || !_shown) return;
         // A menu or a panel open from the bar keeps it down; the next look decides again, input or not (a menu closed
         // with no input, by the front app changing, left the bar down until the mouse moved: the Dock's _lookAgain).
-        if (_bar.Menus.IsOpen || _bar.Menus.Panel != null) { _held = true; return; }
+        if (_bar.Menus.IsOpen || _bar.Menus.Panel != null || KeepDown?.Invoke() == true) { _held = true; return; }
         _shown = false;
         var w = _bar.Window;
         bool animate = _animate();

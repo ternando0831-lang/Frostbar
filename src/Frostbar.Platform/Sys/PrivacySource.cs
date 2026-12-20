@@ -73,9 +73,16 @@ public sealed class ConsentStorePrivacy : IPrivacySource
         _store = store ?? WindowsStore;
         _settle = new Timer(_ => Read());
         foreach (var (key, _) in Devices)
-            if (RegistryWatcher.Open(_store + "\\" + key, () => _settle.Change(150, Timeout.Infinite)) is { } watcher) _watchers.Add(watcher);
+            if (RegistryWatcher.Open(_store + "\\" + key, OnRegistryChanged) is { } watcher) _watchers.Add(watcher);
             else Log.Info($"privacy: {key} has no records to watch");
         _settle.Change(0, Timeout.Infinite); // the first read, off the UI thread
+    }
+
+    void OnRegistryChanged()
+    {
+        if (_disposed) return;
+        try { _settle.Change(150, Timeout.Infinite); }
+        catch (ObjectDisposedException) { }
     }
 
     /// <summary>A spec's shell's own store: a key under the specs' own prefix (StartupStore's), else null.</summary>
@@ -172,7 +179,8 @@ public sealed class ConsentStorePrivacy : IPrivacySource
     public void Dispose()
     {
         _disposed = true;
-        _settle.Dispose();
         foreach (var w in _watchers) w.Dispose();
+        _watchers.Clear();
+        _settle.Dispose();
     }
 }

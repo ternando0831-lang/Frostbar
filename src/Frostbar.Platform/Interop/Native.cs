@@ -11,6 +11,7 @@ public struct RECT
     public readonly int Width => Right - Left;
     public readonly int Height => Bottom - Top;
     public readonly bool Contains(RECT o) => o.Left >= Left && o.Top >= Top && o.Right <= Right && o.Bottom <= Bottom;
+    public readonly bool Intersects(RECT o) => Left < o.Right && Right > o.Left && Top < o.Bottom && Bottom > o.Top;
     public override readonly string ToString() => $"({Left},{Top})-({Right},{Bottom})";
 }
 
@@ -117,13 +118,13 @@ public static class Native
     public const long WS_EX_TOPMOST = 0x8, WS_EX_TRANSPARENT = 0x20, WS_EX_TOOLWINDOW = 0x80, WS_EX_APPWINDOW = 0x40000,
         WS_EX_LAYERED = 0x80000, WS_EX_NOREDIRECTIONBITMAP = 0x200000, WS_EX_NOACTIVATE = 0x8000000;
     public const int WS_POPUP = unchecked((int)0x80000000);
-    public const long WS_SYSMENU = 0x80000;
+    public const long WS_CHILD = 0x40000000, WS_SYSMENU = 0x80000;
     public const uint SWP_NOSIZE = 0x1, SWP_NOMOVE = 0x2, SWP_NOZORDER = 0x4, SWP_NOACTIVATE = 0x10, SWP_FRAMECHANGED = 0x20,
         SWP_SHOWWINDOW = 0x40, SWP_HIDEWINDOW = 0x80, SWP_NOOWNERZORDER = 0x200, SWP_ASYNCWINDOWPOS = 0x4000;
     public static readonly IntPtr HWND_TOPMOST = new(-1), HWND_NOTOPMOST = new(-2), HWND_TOP = IntPtr.Zero, HWND_BOTTOM = new(1);
     public const int SW_HIDE = 0, SW_SHOWNOACTIVATE = 4, SW_SHOWNA = 8;
-    public const uint WM_DESTROY = 0x2, WM_CLOSE = 0x10, WM_NULL = 0, WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E,
-        WM_NCACTIVATE = 0x86, WM_MOUSEACTIVATE = 0x21, WM_DPICHANGED = 0x2E0, WM_POWERBROADCAST = 0x218, WM_HOTKEY = 0x312,
+    public const uint WM_CREATE = 0x1, WM_DESTROY = 0x2, WM_CLOSE = 0x10, WM_NULL = 0, WM_SETTINGCHANGE = 0x1A, WM_DISPLAYCHANGE = 0x7E,
+        WM_NCDESTROY = 0x82, WM_NCACTIVATE = 0x86, WM_MOUSEACTIVATE = 0x21, WM_DPICHANGED = 0x2E0, WM_POWERBROADCAST = 0x218, WM_HOTKEY = 0x312,
         WM_WTSSESSION_CHANGE = 0x2B1, WM_ENDSESSION = 0x16, WM_QUERYENDSESSION = 0x11, WM_SYSCOMMAND = 0x112;
     public const int SC_RESTORE = 0xF120, SC_MINIMIZE = 0xF020, SC_CLOSE = 0xF060;
     public const int MA_NOACTIVATE = 3;
@@ -147,6 +148,12 @@ public static class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string? cls, string? title);
     [DllImport("gdi32.dll", EntryPoint = "GetObjectW")] public static extern int GetObject(IntPtr h, int size, out BITMAP bm);
     [DllImport("gdi32.dll")] public static extern int GetDIBits(IntPtr dc, IntPtr hbm, uint start, uint lines, [Out] byte[] bits, ref BITMAPINFO bmi, uint usage);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
+    [DllImport("gdi32.dll")] public static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFO bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
+    [DllImport("gdi32.dll")] public static extern bool BitBlt(IntPtr dst, int xDst, int yDst, int w, int h, IntPtr src, int xSrc, int ySrc, uint rop);
+    public const uint SRCCOPY = 0x00CC0020, CAPTUREBLT = 0x40000000;
     [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hwnd);
     [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
@@ -170,7 +177,7 @@ public static class Native
     [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] public static extern bool IsHungAppWindow(IntPtr h);
     [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
-    public const uint GW_HWNDPREV = 3;
+    public const uint GW_HWNDPREV = 3, GW_OWNER = 4;
     [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int idx);
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] public static extern IntPtr SetWindowLongPtr(IntPtr h, int idx, IntPtr v);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder sb, int max);
@@ -195,6 +202,18 @@ public static class Native
     [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
     [DllImport("user32.dll")] public static extern bool GetWindowDisplayAffinity(IntPtr h, out uint affinity);
     public const uint WDA_NONE = 0, WDA_EXCLUDEFROMCAPTURE = 0x11;
+    // Left out of DXGI Desktop Duplication only (S41: hidden from DDA while staying visible to WGC/Snipping Tool and BitBlt).
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWCOMPOSITIONATTRIBDATA { public uint Attrib; public IntPtr Data; public nuint Size; }
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool SetWindowCompositionAttribute(IntPtr h, ref WINDOWCOMPOSITIONATTRIBDATA data);
+    [DllImport("user32.dll", SetLastError = true)] public static extern bool GetWindowCompositionAttribute(IntPtr h, ref WINDOWCOMPOSITIONATTRIBDATA data);
+    public const uint WCA_EXCLUDED_FROM_DDA = 24;
+    public static unsafe bool SetExcludedFromDda(IntPtr h, bool excluded)
+    {
+        int val = excluded ? 1 : 0;
+        var data = new WINDOWCOMPOSITIONATTRIBDATA { Attrib = WCA_EXCLUDED_FROM_DDA, Data = (IntPtr)(&val), Size = sizeof(int) };
+        return SetWindowCompositionAttribute(h, ref data);
+    }
     [DllImport("user32.dll")] public static extern bool GetLayeredWindowAttributes(IntPtr h, out uint key, out byte alpha, out uint flags);
     [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern uint RegisterWindowMessage(string s);
@@ -228,12 +247,18 @@ public static class Native
     public static bool ShuttingDown() => GetSystemMetrics(SM_SHUTTINGDOWN) != 0;
 
     // A hook on this thread's own windows (no DLL, no other process): WH_CALLWNDPROC sees each sent message before its
-    // window does (EndSessionWatch).
+    // window does, and comctl32 window subclassing lets EndSessionWatch answer WM_QUERYENDSESSION / WM_ENDSESSION
+    // before WPF's hidden Application window shuts down prematurely on WM_QUERYENDSESSION.
     public const int WH_CALLWNDPROC = 4;
     public delegate IntPtr HookProc(int code, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll", SetLastError = true)] public static extern IntPtr SetWindowsHookEx(int idHook, HookProc proc, IntPtr hMod, uint threadId);
     [DllImport("user32.dll")] public static extern bool UnhookWindowsHookEx(IntPtr hook);
     [DllImport("user32.dll")] public static extern IntPtr CallNextHookEx(IntPtr hook, int code, IntPtr wParam, IntPtr lParam);
+    [DllImport("user32.dll")] public static extern bool EnumThreadWindows(uint threadId, EnumWindowsProc cb, IntPtr lParam);
+    public delegate IntPtr SubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam, UIntPtr uIdSubclass, UIntPtr dwRefData);
+    [DllImport("comctl32.dll", SetLastError = true)] public static extern bool SetWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr uIdSubclass, UIntPtr dwRefData);
+    [DllImport("comctl32.dll")] public static extern bool RemoveWindowSubclass(IntPtr hwnd, SubclassProc proc, UIntPtr uIdSubclass);
+    [DllImport("comctl32.dll")] public static extern IntPtr DefSubclassProc(IntPtr hwnd, uint msg, IntPtr wParam, IntPtr lParam);
 
     /// <summary>winuser.h's TOUCHPAD_PARAMETERS, version 1 (48 bytes): the two bit-field words are Frostbar.Core's TouchpadBits.</summary>
     [StructLayout(LayoutKind.Sequential)]
@@ -289,6 +314,12 @@ public static class Native
     public const uint GA_ROOT = 2, GA_ROOTOWNER = 3;
     [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr h);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr h, int cmd);
+
+    /// <summary>A window's placement: <c>Normal</c> in workspace coordinates; <c>Flags</c> has WPF_RESTORETOMAXIMIZED (2) for a window minimized from maximized.</summary>
+    [StructLayout(LayoutKind.Sequential)]
+    public struct WINDOWPLACEMENT { public int Length, Flags, ShowCmd; public POINT Min, Max; public RECT Normal; }
+    [DllImport("user32.dll")] public static extern bool GetWindowPlacement(IntPtr h, ref WINDOWPLACEMENT p);
+    public const int WPF_RESTORETOMAXIMIZED = 2, DWMWA_TRANSITIONS_FORCEDISABLED = 3;
 
     [StructLayout(LayoutKind.Sequential)]
     struct CURSORINFO { public int cbSize, flags; public IntPtr hCursor; public POINT ptScreenPos; }

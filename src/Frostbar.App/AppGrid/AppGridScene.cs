@@ -93,6 +93,7 @@ public sealed class AppGridScene : IDisposable
     IReadOnlyList<int> _openShown = [];
     int _folderPage, _folderFaint = -1, _folderPressed = -1;
     long _folderAnimatingUntil;
+    Vector3 _folderMorphOffset;
     System.Windows.Threading.DispatcherTimer? _folderClosing;
     Action? _folderClosed;
 
@@ -317,7 +318,7 @@ public sealed class AppGridScene : IDisposable
             if (f.FolderName != t.FolderName) { ReleaseLabel(f); f.FolderName = t.FolderName!; }
             if (!f.Apps.SequenceEqual(t.Apps)) { f.Apps = t.Apps; f.Dirty = true; }
         }
-        foreach (var gone in _folders.Values.Where(f => !keep.Contains(f.Key) && f != _open).ToList())
+        foreach (var gone in _folders.Values.Where(f => !keep.Contains(f.Key)).ToList())
         {
             _folders.Remove(gone.Key);
             Dispose(gone);
@@ -328,6 +329,10 @@ public sealed class AppGridScene : IDisposable
 
     void Dispose(Tile it)
     {
+        if (ReferenceEquals(_faintTile, it)) { _faintTile = null; _faint = -1; }
+        if (ReferenceEquals(_folderFaintTile, it)) { _folderFaintTile = null; _folderFaint = -1; }
+        if (ReferenceEquals(_given, it)) { _given = null; _shade.IsVisible = false; }
+        for (int i = 0; i < _shownTiles.Count; i++) if (ReferenceEquals(_shownTiles[i], it)) _shownTiles[i] = null!;
         (it.Icon.Parent as ContainerVisual)?.Children.Remove(it.Icon);
         (it.Label.Parent as ContainerVisual)?.Children.Remove(it.Label);
         if (it.IconBrush != null) ReleaseIcon(it.IconBrush);
@@ -774,22 +779,36 @@ public sealed class AppGridScene : IDisposable
         _title.IsVisible = true;
         foreach (var v in new Windows.UI.Composition.Visual[] { _dim, _folderLayer }) { v.StopAnimation("Opacity"); v.Opacity = 1; }
         _folderLayer.StopAnimation("Scale");
+        _folderLayer.StopAnimation("Offset");
         _folderLayer.Scale = Vector3.One;
+        _folderLayer.Offset = Vector3.Zero;
+        _folderLayer.CenterPoint = new Vector3(Px(panel.X + panel.Width / 2), Px(panel.Y + panel.Height / 2), 0);
+        _folderMorphOffset = FolderMorphOffset(folder.Key, panel);
         _folderAnimatingUntil = 0;
         FadeGrid(GridUnderFolder, animate ? FolderOpenMs : 0);
         if (!animate) return;
-        _folderLayer.CenterPoint = new Vector3(Px(panel.X + panel.Width / 2), Px(panel.Y + panel.Height / 2), 0);
         var fade = _c.CreateScalarKeyFrameAnimation();
         fade.InsertKeyFrame(0f, 0f);
         fade.InsertKeyFrame(1f, 1f, _ease);
         fade.Duration = TimeSpan.FromMilliseconds(FolderOpenMs);
-        var zoom = _c.CreateVector3KeyFrameAnimation();
-        zoom.InsertKeyFrame(0f, FolderZoom());
-        zoom.InsertKeyFrame(1f, Vector3.One, _ease);
-        zoom.Duration = TimeSpan.FromMilliseconds(FolderOpenMs);
         _dim.StartAnimation("Opacity", fade);
         _folderLayer.StartAnimation("Opacity", fade);
-        _folderLayer.StartAnimation("Scale", zoom);
+        if (!ReduceMotion.Calms("folderZoom"))
+        {
+            var zoom = _c.CreateVector3KeyFrameAnimation();
+            zoom.InsertKeyFrame(0f, FolderMorphScale);
+            zoom.InsertKeyFrame(1f, Vector3.One, _ease);
+            zoom.Duration = TimeSpan.FromMilliseconds(FolderOpenMs);
+            _folderLayer.StartAnimation("Scale", zoom);
+            if (_folderMorphOffset != Vector3.Zero)
+            {
+                var shift = _c.CreateVector3KeyFrameAnimation();
+                shift.InsertKeyFrame(0f, _folderMorphOffset);
+                shift.InsertKeyFrame(1f, Vector3.Zero, _ease);
+                shift.Duration = TimeSpan.FromMilliseconds(FolderOpenMs);
+                _folderLayer.StartAnimation("Offset", shift);
+            }
+        }
         _folderAnimatingUntil = Environment.TickCount64 + (long)FolderOpenMs;
     }
 
@@ -807,11 +826,27 @@ public sealed class AppGridScene : IDisposable
         _folderClip.Offset = _panel.Offset;
         _folderClip.Size = _panel.Size;
         _folderLayer.CenterPoint = new Vector3(Px(panel.X + panel.Width / 2), Px(panel.Y + panel.Height / 2), 0);
+        _folderMorphOffset = FolderMorphOffset(_open.Key, panel, _folderMorphOffset);
         SetTitle(name);
     }
 
-    /// <summary>The folder's panel's size where it opens from and closes to: a little smaller (reduced motion: its own, it only fades).</summary>
-    static Vector3 FolderZoom() => ReduceMotion.Calms("folderZoom") ? Vector3.One : new Vector3(0.96f, 0.96f, 1f);
+    /// <summary>The folder panel's morph scale (from/to the clicked folder icon's centre).</summary>
+    static readonly Vector3 FolderMorphScale = new(0.65f, 0.65f, 1f);
+
+    /// <summary>Offset (pixels) from the open panel's centre to the folder icon's centre on the current page.</summary>
+    Vector3 FolderMorphOffset(string key, Box panel, Vector3 fallback = default)
+    {
+        for (int k = 0; k < _shown.Count; k++)
+        {
+            if (!_shown[k].IsFolder || _shown[k].Key != key) continue;
+            if (k / _layout.PerPage != _page) return fallback;
+            var (icon, _) = GridGeometry.Item(_layout, k % _layout.PerPage);
+            float ix = Px(icon.X + icon.Width / 2), iy = Px(icon.Y + icon.Height / 2);
+            float px = Px(panel.X + panel.Width / 2), py = Px(panel.Y + panel.Height / 2);
+            return new Vector3(ix - px, iy - py, 0);
+        }
+        return fallback;
+    }
 
     /// <summary>The open folder's name's width as drawn (DIPs): a click on it edits it.</summary>
     public double TitleWidth { get; private set; }
@@ -989,12 +1024,23 @@ public sealed class AppGridScene : IDisposable
         var fade = _c.CreateScalarKeyFrameAnimation();
         fade.InsertKeyFrame(1f, 0f, _smooth);
         fade.Duration = TimeSpan.FromMilliseconds(FolderCloseMs);
-        var zoom = _c.CreateVector3KeyFrameAnimation();
-        zoom.InsertKeyFrame(1f, FolderZoom(), _smooth);
-        zoom.Duration = TimeSpan.FromMilliseconds(FolderCloseMs);
         _dim.StartAnimation("Opacity", fade);
         _folderLayer.StartAnimation("Opacity", fade);
-        _folderLayer.StartAnimation("Scale", zoom);
+        if (!ReduceMotion.Calms("folderZoom"))
+        {
+            if (_openLayout is { } ol) _folderMorphOffset = FolderMorphOffset(_open.Key, ol.Panel, _folderMorphOffset);
+            var zoom = _c.CreateVector3KeyFrameAnimation();
+            zoom.InsertKeyFrame(1f, FolderMorphScale, _smooth);
+            zoom.Duration = TimeSpan.FromMilliseconds(FolderCloseMs);
+            _folderLayer.StartAnimation("Scale", zoom);
+            if (_folderMorphOffset != Vector3.Zero)
+            {
+                var shift = _c.CreateVector3KeyFrameAnimation();
+                shift.InsertKeyFrame(1f, _folderMorphOffset, _smooth);
+                shift.Duration = TimeSpan.FromMilliseconds(FolderCloseMs);
+                _folderLayer.StartAnimation("Offset", shift);
+            }
+        }
         _folderClosing ??= new System.Windows.Threading.DispatcherTimer(TimeSpan.FromMilliseconds(FolderCloseMs + 20), System.Windows.Threading.DispatcherPriority.Normal,
             (_, _) => FinishClosingFolder(), System.Windows.Threading.Dispatcher.CurrentDispatcher);
         _folderClosing.Stop();
@@ -1004,6 +1050,11 @@ public sealed class AppGridScene : IDisposable
     void FinishClosingFolder()
     {
         _folderClosing?.Stop();
+        _folderLayer.StopAnimation("Scale");
+        _folderLayer.StopAnimation("Offset");
+        _folderLayer.Scale = Vector3.One;
+        _folderLayer.Offset = Vector3.Zero;
+        _folderMorphOffset = Vector3.Zero;
         foreach (int i in _inFolder.ToList()) if (i < _items.Count) MoveTo(_items[i], _pages, hide: true);
         _inFolder.Clear();
         MoveShade(_pages);

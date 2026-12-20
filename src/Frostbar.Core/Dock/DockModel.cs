@@ -7,7 +7,7 @@ namespace Frostbar.Core.Dock;
 public enum DockItemKind { App, Separator, AppGrid, Trash, Folder, MinimizedWindow }
 
 /// <summary>A pinned app as settings keep it, with its AppID resolved by the platform; or a separator kept among them.</summary>
-public sealed record PinnedApp(string PinKey, string AppId, string Name, string LaunchTarget, bool Separator = false);
+public sealed record PinnedApp(string PinKey, string AppId, string Name, string LaunchTarget, bool Separator = false, string? ExePath = null);
 
 /// <summary>A top-level app window (callers pass them top to bottom in z-order).</summary>
 /// <param name="Elsewhere">On another virtual desktop: the app runs, but the window is not shown here.</param>
@@ -18,6 +18,9 @@ public sealed record DockItem(DockItemKind Kind, string Key, string AppId, strin
     IReadOnlyList<RunningWindow> Windows, bool Active)
 {
     public bool Running => Windows.Count > 0;
+
+    /// <summary>At least one window of this app is on the current virtual desktop (not all on other desktops).</summary>
+    public bool RunningHere => Windows.Any(w => !w.Elsewhere);
 
     /// <summary>Dragged along the row, it moves: an app, or a separator the user put among the kept apps (the fixed items stay).</summary>
     public bool Movable => Kind == DockItemKind.App || Kind == DockItemKind.Separator && Pinned;
@@ -63,28 +66,72 @@ public static class DockModel
         IReadOnlyList<PinnedApp>? launching = null, IReadOnlyCollection<string>? stayRecent = null)
     {
         var byApp = new Dictionary<string, List<RunningWindow>>(StringComparer.OrdinalIgnoreCase);
-        foreach (var w in windows)
+        var windowOrder = new Dictionary<long, int>(windows.Count);
+        for (int i = 0; i < windows.Count; i++)
         {
+            var w = windows[i];
+            windowOrder.TryAdd(w.Hwnd, i);
             if (!byApp.TryGetValue(w.AppId, out var list)) byApp[w.AppId] = list = new List<RunningWindow>();
             list.Add(w);
         }
 
-        var items = new List<DockItem>();
+        // Phase 1: exact AppID match across all pins so explicit/PWA pins always claim their windows first.
+        var pinWindows = new List<RunningWindow>?[pins.Count];
+        var pinnedExes = new List<string>();
         var claimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var p in pins)
+        for (int i = 0; i < pins.Count; i++)
         {
+            var p = pins[i];
+            if (p.Separator) continue;
+            if (claimed.Add(p.AppId) && byApp.TryGetValue(p.AppId, out var ws)) pinWindows[i] = new List<RunningWindow>(ws);
+            if (!AppIds.IsWebApp(p.AppId) && PinExeOf(p) is { } pe && !AppIds.IsSharedHostExe(pe)) pinnedExes.Add(pe);
+        }
+
+        // Phase 2: exe / launcher-pair fallback for unclaimed non-PWA windows (handles direct .exe pins and launchers).
+        foreach (var (winAppId, ws) in byApp)
+        {
+            if (claimed.Contains(winAppId) || AppIds.IsWebApp(winAppId)) continue;
+            string? winExe = ws.FirstOrDefault(w => !string.IsNullOrEmpty(w.ExePath))?.ExePath;
+            if (string.IsNullOrEmpty(winExe) || AppIds.IsSharedHostExe(winExe)) continue;
+            for (int i = 0; i < pins.Count; i++)
+            {
+                var p = pins[i];
+                if (p.Separator || AppIds.IsWebApp(p.AppId)) continue;
+                string? pinExe = PinExeOf(p);
+                if (string.IsNullOrEmpty(pinExe) || AppIds.IsSharedHostExe(pinExe)) continue;
+                if (!AppIds.SameProgram(pinExe, winExe)) continue;
+                if (pinWindows[i] == null) pinWindows[i] = new List<RunningWindow>(ws);
+                else
+                {
+                    pinWindows[i]!.AddRange(ws);
+                    pinWindows[i]!.Sort((a, b) => windowOrder[a.Hwnd].CompareTo(windowOrder[b.Hwnd]));
+                }
+                claimed.Add(winAppId);
+                break;
+            }
+        }
+
+        var items = new List<DockItem>();
+        for (int i = 0; i < pins.Count; i++)
+        {
+            var p = pins[i];
             if (p.Separator)
             {
                 items.Add(new DockItem(DockItemKind.Separator, p.PinKey, "", p.Name, null, true, [], false));
                 continue;
             }
-            var mine = claimed.Add(p.AppId) && byApp.TryGetValue(p.AppId, out var ws) ? ws : (IReadOnlyList<RunningWindow>)[];
-            items.Add(new DockItem(DockItemKind.App, p.PinKey, p.AppId, p.Name, p.LaunchTarget, true, mine, IsFront(p.AppId, frontAppId) && mine.Count > 0));
+            IReadOnlyList<RunningWindow> mine = pinWindows[i] ?? (IReadOnlyList<RunningWindow>)[];
+            bool active = mine.Any(w => !w.Elsewhere)
+                && (IsFront(p.AppId, frontAppId) || mine.Any(w => !w.Elsewhere && IsFront(w.AppId, frontAppId)));
+            items.Add(new DockItem(DockItemKind.App, p.PinKey, p.AppId, p.Name, p.LaunchTarget, true, mine, active));
         }
+
+        static bool MatchesExeList(PinnedApp p, List<string> exes) =>
+            !AppIds.IsWebApp(p.AppId) && PinExeOf(p) is { } pe && !AppIds.IsSharedHostExe(pe) && exes.Any(x => AppIds.SameProgram(x, pe));
 
         // Apps starting: the kept ones bounce in their own items; the others stand with the running apps from now on.
         var starting = new Dictionary<string, PinnedApp>(StringComparer.OrdinalIgnoreCase);
-        foreach (var l in launching ?? []) if (!claimed.Contains(l.AppId)) starting.TryAdd(l.AppId, l);
+        foreach (var l in launching ?? []) if (!claimed.Contains(l.AppId) && !MatchesExeList(l, pinnedExes)) starting.TryAdd(l.AppId, l);
         bool Stays(string id) => recent != null && stayRecent != null && stayRecent.Contains(id, StringComparer.OrdinalIgnoreCase)
             && recent.Any(r => string.Equals(r.AppId, id, StringComparison.OrdinalIgnoreCase));
 
@@ -100,7 +147,7 @@ public static class DockModel
             if (byApp.TryGetValue(id, out var ws))
             {
                 var first = ws[0];
-                running.Add(new DockItem(DockItemKind.App, "running:" + id, id, first.AppName, first.ExePath, false, ws, IsFront(id, frontAppId)));
+                running.Add(new DockItem(DockItemKind.App, "running:" + id, id, first.AppName, first.ExePath, false, ws, IsFront(id, frontAppId) && ws.Any(w => !w.Elsewhere)));
             }
             else
             {
@@ -111,14 +158,22 @@ public static class DockModel
         if (recent == null) items.AddRange(running);
         else
         {
+            var runningExes = new List<string>();
+            foreach (var item in running)
+            {
+                if (AppIds.IsWebApp(item.AppId)) continue;
+                string? exe = item.Windows.FirstOrDefault(w => !string.IsNullOrEmpty(w.ExePath))?.ExePath ?? AppIds.ExePathOf(item.LaunchTarget);
+                if (!string.IsNullOrEmpty(exe) && !AppIds.IsSharedHostExe(exe)) runningExes.Add(exe);
+            }
             var lately = recent
-                .Where(r => !claimed.Contains(r.AppId) && (Stays(r.AppId) || !byApp.ContainsKey(r.AppId) && !runningOrder.Contains(r.AppId, StringComparer.OrdinalIgnoreCase)))
+                .Where(r => !claimed.Contains(r.AppId) && !MatchesExeList(r, pinnedExes) && !MatchesExeList(r, runningExes)
+                    && (Stays(r.AppId) || !byApp.ContainsKey(r.AppId) && !runningOrder.Contains(r.AppId, StringComparer.OrdinalIgnoreCase)))
                 .DistinctBy(r => r.AppId, StringComparer.OrdinalIgnoreCase)
                 .Take(MaxRecent)
                 .Select(r =>
                 {
                     var ws = byApp.TryGetValue(r.AppId, out var l) ? l : (IReadOnlyList<RunningWindow>)[];
-                    return new DockItem(DockItemKind.App, RecentPrefix + r.AppId, r.AppId, r.Name, r.LaunchTarget, false, ws, IsFront(r.AppId, frontAppId) && ws.Count > 0);
+                    return new DockItem(DockItemKind.App, RecentPrefix + r.AppId, r.AppId, r.Name, r.LaunchTarget, false, ws, IsFront(r.AppId, frontAppId) && ws.Any(w => !w.Elsewhere));
                 })
                 .ToList();
             if (running.Count + lately.Count > 0)
@@ -156,6 +211,8 @@ public static class DockModel
         foreach (var w in windows) if (now.ContainsKey(w.Hwnd) && !order.Contains(w.Hwnd)) order.Add(w.Hwnd);
         return [.. order.Select(h => now[h])];
     }
+
+    static string? PinExeOf(PinnedApp p) => p.ExePath ?? AppIds.ExePathOf(p.LaunchTarget) ?? AppIds.ExePathOf(p.AppId);
 
     static bool IsFront(string appId, string? front) => front != null && string.Equals(appId, front, StringComparison.OrdinalIgnoreCase);
 
@@ -228,12 +285,12 @@ public static class DockModel
     }
 
     /// <summary>
-    /// What a click on an app does: start it if no window of it is anywhere; minimize this desktop's windows if it is
-    /// in front (and the setting says so) and one of them is shown; otherwise, as macOS does, bring forward every window
-    /// of this desktop that is not minimized, keeping their order (stage 3-1: the topmost one ends up active; the
-    /// minimized ones stay so); with none shown, the topmost of this desktop, and only then one on another desktop
-    /// (Windows goes to its desktop). An app can be in front with nothing shown here: a window moved to another desktop
-    /// while in front stays the foreground window, hidden (2026-10-15, vd-probe); minimizing then did nothing.
+    /// What a click on an app does: start it on this desktop if no window of it is here (even when it runs on another
+    /// virtual desktop: 2026-12-02, the user chose launching on the current desktop over jumping back; other desktops'
+    /// windows remain reachable via Overview, Search's window results, and the Dock's right-click list); minimize this
+    /// desktop's windows if it is in front (and the setting says so) and one of them is shown; otherwise, as macOS does,
+    /// bring forward every window of this desktop that is not minimized, keeping their order (stage 3-1: the topmost one
+    /// ends up active; the minimized ones stay so), or restore its topmost minimized window on this desktop.
     /// </summary>
     public static DockClick Click(DockItem item, bool minimizeWhenFront)
     {
@@ -243,10 +300,10 @@ public static class DockModel
         if (!item.Running) return new DockClick(DockAction.Launch, 0);
         if (item.Active && minimizeWhenFront && ToMinimize(item).Any()) return new DockClick(DockAction.MinimizeAll, 0);
         var here = item.Windows.Where(w => !w.Elsewhere).ToList();
+        if (here.Count == 0) return new DockClick(DockAction.Launch, 0);
         var shown = here.Where(w => !w.Minimized).ToList();
         if (shown.Count > 1) return new DockClick(DockAction.ActivateAll, shown[0].Hwnd, [.. shown.Select(w => w.Hwnd)]);
-        var pick = shown.FirstOrDefault() ?? here.FirstOrDefault()
-            ?? item.Windows.FirstOrDefault(w => !w.Minimized) ?? item.Windows[0];
+        var pick = shown.FirstOrDefault() ?? here[0];
         return new DockClick(DockAction.Activate, pick.Hwnd);
     }
 

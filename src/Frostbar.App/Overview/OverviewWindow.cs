@@ -5,6 +5,7 @@ using System.Windows.Markup;
 using System.Windows.Media;
 using Frostbar.App.Common;
 using Frostbar.Platform.Dwm;
+using Frostbar.Platform.Interop;
 using Motion = Frostbar.Core.Shell.MotionTable;
 
 namespace Frostbar.App.Overview;
@@ -72,6 +73,7 @@ public sealed class OverviewWindow : Window
 
         _backdrop = new WindowBackdrop(this, material) { TakesSpill = false }; // the ground under the windows
         _backdrop.FadePlate(0, 0);
+        SourceInitialized += (_, _) => Native.AddExStyle(Handle, Native.WS_EX_TOOLWINDOW);
     }
 
     public void SetMaterial(Material m) => _backdrop.SetMaterial(m);

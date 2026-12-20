@@ -37,13 +37,14 @@ public sealed class FolderStackPopup : PanelPopup
     {
         _icon = icon;
         _hover = new SolidColorBrush(t.Dark ? Color.FromArgb(0x26, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x16, 0, 0, 0));
-        Body.MinWidth = Columns * Cell;
-        Body.Children.Add(Heading(name));
         var items = List(folder);
+        int cols = Math.Max(1, Math.Min(Columns, items.Count));
+        Body.MinWidth = cols * Cell;
+        Body.Children.Add(Heading(name));
         if (items.Count == 0) Body.Children.Add(new TextBlock { Text = s["dock.stackEmpty"], Foreground = Dim, Margin = new Thickness(0, 4, 0, 4) });
         else
         {
-            var grid = new WrapPanel { Width = Columns * Cell };
+            var grid = new WrapPanel { Width = cols * Cell, HorizontalAlignment = HorizontalAlignment.Left };
             foreach (var item in items) grid.Children.Add(CellFor(item, open));
             var scroll = new ScrollViewer
             {

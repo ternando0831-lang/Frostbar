@@ -273,13 +273,21 @@ public sealed class MenuBarController : IDisposable
         ReadOutputBattery();
     }
 
+    /// <summary>Do Not Disturb or focus session state was refreshed (the Dynamic Island listens).</summary>
+    public event Action? FocusChanged;
+
+    int _focusGen;
+
     /// <summary>The moon while do not disturb or a focus session is on.</summary>
-    void RefreshFocus()
+    async void RefreshFocus()
     {
+        int gen = ++_focusGen;
         var sw = System.Diagnostics.Stopwatch.StartNew();
-        bool on = DoNotDisturb.IsOn() == true || FocusSessions.Active;
+        bool on = await Task.Run(() => DoNotDisturb.IsOn() == true || FocusSessions.Active);
+        if (_disposed || gen != _focusGen) return;
         if (sw.ElapsedMilliseconds > 20) Log.Debug($"focus: read in {sw.ElapsedMilliseconds} ms");
         Window.SetFocus(on, _s["cc.focus"]);
+        FocusChanged?.Invoke();
     }
 
     /// <summary>
@@ -351,6 +359,7 @@ public sealed class MenuBarController : IDisposable
         int input = Window.LastInputTime;
         Window.LastInputTime = 0;
         if (ControlCenterPanel != null) { Menus.Close(); return; }
+        _audio.EnsureOutputsAndInput();
         int queued = input != 0 ? Math.Max(0, Environment.TickCount - input) : 0;
         var sw = System.Diagnostics.Stopwatch.StartNew();
         Menus.OpenPanel(NewControlCenterPanel(), anchor);
@@ -549,7 +558,7 @@ public sealed class MenuBarController : IDisposable
     {
         switch (key)
         {
-            case "clock": ToggleNotificationCenter(); break;
+            case "clock": ToggleNotificationCenter(Window.LastInputTime); break; // the clock's press: its time
             case "search": if (OpenSearch != null) OpenSearch(); else Chord("Win+S"); break;
             case "control-center": ToggleControlCenter(anchor); break;
             // The capsule opens the Control Center, which names the apps at its top (macOS's indicator is part of it).
@@ -568,6 +577,7 @@ public sealed class MenuBarController : IDisposable
                 break;
             case "volume":
                 if (ClosedOwnPanel(key)) break;
+                _audio.EnsureOutputsAndInput();
                 if (_audio.Available) OpenPanel(key, new ViewPanel(_theme.Current, PanelMaterial(), new SoundView(Kit(), _audio, Menus.Close, null)), anchor);
                 break;
             case "battery":
@@ -601,7 +611,7 @@ public sealed class MenuBarController : IDisposable
         var icons = Window.OverflowIcons;
         if (icons.Count == 0 || _trayHost is not { } tray) return;
         var panel = new TrayOverflowPanel(_theme.Current, PanelMaterial(), icons, tray.Mouse, Menus.Close);
-        panel.Closed += (_, _) => tray.SetPlacements(Window.TrayRects());
+        panel.Closed += (_, _) => { if (!_disposed) tray.SetPlacements(Window.TrayRects()); };
         OpenPanel("tray-overflow", panel, anchor);
         tray.SetPlacements(panel.IconRects());
     }
@@ -643,10 +653,26 @@ public sealed class MenuBarController : IDisposable
     /// </summary>
     public Frostbar.Core.Shell.BalloonList? Balloons { get; set; }
 
+    /// <summary>
+    /// Diagnostics: the clock's press to the open notification centre's first frame, in parts (ms): the press waiting
+    /// for its handler (the message clock's ~16 ms steps), the panel made, shown, and its first frame (null: not opened
+    /// yet). All from the press: made and shown are from the handler's start.
+    /// </summary>
+    public NotificationCenterOpenTimes? LastNotificationCenterOpen { get; private set; }
+
+    public sealed record NotificationCenterOpenTimes(int Queued, int Made, int Shown, int Frame);
+
     /// <summary>Opens the notification centre under the clock, or closes it when it is open (macOS's clock does).</summary>
-    public void ToggleNotificationCenter()
+    /// <param name="pressTime">
+    /// The clock's press (its message time), for the diagnostics' timing; 0 from a hot corner or a search action. Not
+    /// read from the bar here: a pointer passing over its titles leaves a time there that no menu took (2026-11-20 review).
+    /// </param>
+    public void ToggleNotificationCenter(int pressTime = 0)
     {
+        Window.LastInputTime = 0;
         if (ClosedOwnPanel("clock")) return;
+        int queued = pressTime != 0 ? Math.Max(0, Environment.TickCount - pressTime) : 0;
+        var sw = System.Diagnostics.Stopwatch.StartNew();
         NotificationCenterOpening?.Invoke(); // the banners go: the centre lists them (macOS)
         var balloons = Balloons;
         // A spec's photos (FROSTBAR_E2E_NOTICES=spec): Windows' notifications are the user's, neither read nor cleared; the
@@ -662,9 +688,24 @@ public sealed class MenuBarController : IDisposable
                 if (balloons != null) list.AddRange(balloons.Items); // back on the UI thread, where the balloons are kept
                 return list;
             },
-            id => Frostbar.Core.Shell.BalloonList.IsBalloon(id) ? balloons?.Remove(id) == true : spec ? SpecNotices!.RemoveAll(n => n.Id == id) > 0 : NotificationService.Remove(id),
+            ids =>
+            {
+                List<uint>? winIds = null;
+                foreach (var id in ids)
+                {
+                    if (Frostbar.Core.Shell.BalloonList.IsBalloon(id)) balloons?.Remove(id);
+                    else if (spec) SpecNotices!.RemoveAll(n => n.Id == id);
+                    else (winIds ??= new()).Add(id);
+                }
+                if (winIds == null) return Task.CompletedTask;
+                return Task.Run(() =>
+                {
+                    foreach (var id in winIds) NotificationService.Remove(id);
+                });
+            },
             () => { balloons?.Clear(); if (spec) { SpecNotices!.Clear(); return Task.FromResult(true); } return NotificationService.ClearAsync(only); },
-            spec ? () => "Allowed" : NotificationService.Access, DoNotDisturb.IsOn,
+            spec ? () => Task.FromResult("Allowed") : () => Task.Run(NotificationService.Access),
+            () => Task.Run(DoNotDisturb.IsOn),
             (appId, _) => appId.Length == 0 ? null : SmallIcons().Get("nc:" + appId, _identity.IconSource(appId, null)),
             n =>
             {
@@ -673,7 +714,25 @@ public sealed class MenuBarController : IDisposable
                 // test target only (a card of PowerShell's opened PowerShell on the user's desktop).
                 else Runner.Open(@"shell:AppsFolder\" + n.AppId);
             });
-        OpenPanel("clock", new NotificationCenterPanel(_theme.Current, PanelMaterial(GlassShape.LargePanel), PieceMaterial(), _s, services, Menus.Close), Window.StatusRect("clock"));
+        long making = System.Diagnostics.Stopwatch.GetTimestamp();
+        var panel = new NotificationCenterPanel(_theme.Current, PanelMaterial(GlassShape.LargePanel), PieceMaterial(), _s, services, Menus.Close);
+        int made = (int)sw.ElapsedMilliseconds;
+        FrameTrace.Note("make", making);
+        long showing = System.Diagnostics.Stopwatch.GetTimestamp();
+        OpenPanel("clock", panel, Window.StatusRect("clock"));
+        int shown = (int)sw.ElapsedMilliseconds;
+        FrameTrace.Note("show", showing);
+        LastNotificationCenterOpen = null;
+        EventHandler? frame = null;
+        frame = (_, _) =>
+        {
+            FrameTrace.Note("first frame", System.Diagnostics.Stopwatch.GetTimestamp());
+            System.Windows.Media.CompositionTarget.Rendering -= frame;
+            var times = new NotificationCenterOpenTimes(queued, made, shown, (int)sw.ElapsedMilliseconds);
+            LastNotificationCenterOpen = times;
+            Log.Debug($"notification centre: opened (ms): press waited {times.Queued}, made {times.Made}, shown {times.Shown}, first frame {times.Frame}");
+        };
+        System.Windows.Media.CompositionTarget.Rendering += frame;
     }
 
 
@@ -681,6 +740,7 @@ public sealed class MenuBarController : IDisposable
     public Settings.SystemServices SystemServices()
     {
         StartControlCenterServices();
+        _audio.EnsureOutputsAndInput();
         return new Settings.SystemServices(_wifi!, _radios!, _bluetooth!, _audio, _battery, AskWifiPassword,
             (appId, exe) => _identity.DisplayName(appId, exe), (key, source) => SmallIcons().Get("mix:" + key, source), _brightness);
     }
@@ -740,7 +800,7 @@ public sealed class MenuBarController : IDisposable
         _trayHost = tray;
         // Where the user put each icon (the settings' menu bar page): on the bar, in the » panel, or not at all.
         _trayChanged = items => Window.SetTray(items.Select(i => new TrayIconView(i.Key, i.Icon, i.Tooltip,
-            TrayPlaces.Parse(_settings.MenuBar.TrayIcons.GetValueOrDefault(i.SettingsKey)))).ToList());
+            TrayPlaces.Of(_settings.MenuBar.TrayIcons, i.SettingsKey, _settings.MenuBar.TrayIconsDefault))).ToList());
         tray.Changed += _trayChanged;
         Window.TrayIconMouse += (key, button, down) =>
         {

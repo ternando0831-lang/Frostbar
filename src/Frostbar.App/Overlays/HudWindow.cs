@@ -37,6 +37,7 @@ public sealed class HudWindow : PanelPopup
 
     const double SlideMs = Motion.HudSlide;
     bool _set;
+    int _waves;
 
     void Fill()
     {
@@ -81,9 +82,12 @@ public sealed class HudWindow : PanelPopup
     /// <summary>What it shows now.</summary>
     public void Set(HudKind kind, int percent, int waves, bool muted)
     {
+        bool kindChanged = _set && kind != Kind;
+        bool glyphPop = _set && !kindChanged && (muted != Muted || waves != _waves);
         Kind = kind;
         Percent = Math.Clamp(percent, 0, 100);
         Muted = muted;
+        _waves = waves;
         _glyph.Children.Clear();
         if (kind == HudKind.Brightness) _glyph.Children.Add(Glyphs.Stroke(Glyphs.Sun, GlyphSize, Text, GlyphStroke));
         else
@@ -92,8 +96,17 @@ public sealed class HudWindow : PanelPopup
             if (waves == 0) _glyph.Children.Add(Glyphs.Stroke(Glyphs.Mute, GlyphSize, Text, GlyphStroke));
             else for (int i = 0; i < waves; i++) _glyph.Children.Add(Glyphs.Stroke(Glyphs.SpeakerWaves[i], GlyphSize, Text, GlyphStroke));
         }
+        if (glyphPop && Animate && !ReduceMotion.Calms("glyphPop"))
+        {
+            var scale = _glyph.RenderTransform is ScaleTransform { IsFrozen: false } existing ? existing : new ScaleTransform(1, 1);
+            _glyph.RenderTransformOrigin = new Point(0.5, 0.5);
+            _glyph.RenderTransform = scale;
+            Tween.Stop(scale, ScaleTransform.ScaleXProperty);
+            scale.ScaleX = scale.ScaleY = 0.86;
+            Tween.To(scale, 1.0, Motion.GlyphPop, Tween.Spring(Motion.GlyphPopDamping));
+        }
         double level = muted ? 0 : Percent / 100.0;
-        if (_set && Animate) Tween.To(this, LevelProperty, level, SlideMs);
+        if (_set && !kindChanged && Animate) Tween.To(this, LevelProperty, level, SlideMs);
         else
         {
             Tween.Stop(this, LevelProperty);

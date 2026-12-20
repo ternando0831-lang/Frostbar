@@ -124,12 +124,18 @@ public sealed partial class SettingsWindow
 
         async Task Join(WifiNetwork n)
         {
+            int page = _shown;
             joining = n.Ssid;
             failed = null;
             Fill();
             var result = await wifi.ConnectAsync(n.Ssid, null);
+            if (!area.IsLoaded || _shown != page) return;
             joining = null;
-            if (result == Windows.Devices.WiFi.WiFiConnectionStatus.InvalidCredential && n.Secured) await sys.AskWifiPassword(n.Ssid);
+            if (result == Windows.Devices.WiFi.WiFiConnectionStatus.InvalidCredential && n.Secured)
+            {
+                await sys.AskWifiPassword(n.Ssid);
+                if (!area.IsLoaded || _shown != page) return;
+            }
             else if (result != Windows.Devices.WiFi.WiFiConnectionStatus.Success) failed = n.Ssid;
             Reread();
         }

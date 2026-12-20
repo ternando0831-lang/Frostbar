@@ -10,6 +10,7 @@ using Frostbar.Core.Localization;
 using Frostbar.Core.Shell;
 using Frostbar.Core.Time;
 using Frostbar.Platform.Dwm;
+using Frostbar.Platform.Shell;
 using Frostbar.Platform.Sys;
 using Motion = Frostbar.Core.Shell.MotionTable;
 
@@ -21,8 +22,8 @@ namespace Frostbar.App.ControlCenter;
 /// they are gone from Windows (off the UI thread).
 /// </summary>
 public sealed record NotificationCenterServices(
-    Func<Task<IReadOnlyList<Notice>>> Read, Func<uint, bool> Remove, Func<Task<bool>> Clear, Func<string> Access,
-    Func<bool?> DoNotDisturb, Func<string, string, ImageSource?> Icon, Action<Notice> Open);
+    Func<Task<IReadOnlyList<Notice>>> Read, Func<IReadOnlyList<uint>, Task> Remove, Func<Task<bool>> Clear, Func<Task<string>> Access,
+    Func<Task<bool?>> DoNotDisturb, Func<string, string, ImageSource?> Icon, Action<Notice> Open);
 
 /// <summary>
 /// The notification centre (macOS's, opened from the clock): Windows' notifications grouped by app, newest first, each
@@ -50,8 +51,9 @@ public sealed class NotificationCenterPanel : PanelPopup
     /// <summary>The notifications the list shows now (null: none shown yet, or the note about access).</summary>
     uint[]? _shownIds;
     DateOnly _month;
-    bool _read, _waiting, _closed;
+    bool _read, _waiting, _closed, _dnd = _lastDnd;
     int _reads;
+    static bool _lastDnd;
 
     /// <summary>The notifications shown, their cards by id, and the dismiss buttons (diagnostics: the specs click them).</summary>
     public IReadOnlyList<Notice> Shown => _items;
@@ -91,16 +93,19 @@ public sealed class NotificationCenterPanel : PanelPopup
             Child = new TextBlock { Text = s["nc.clearAll"], FontSize = 12 }, Padding = new Thickness(14, 4, 14, 5), CornerRadius = new CornerRadius(13),
             Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 0, 0, 10), Visibility = Visibility.Collapsed,
         };
+        _clearAll.MouseEnter += (_, _) => _clearAll.Background = _hover;
+        _clearAll.MouseLeave += (_, _) => _clearAll.Background = Brushes.Transparent;
         _clearAll.MouseLeftButtonUp += (_, e) => { e.Handled = true; ClearAll(); };
         KeyNav.SetRun(_clearAll, ClearAll); // D2
         GlassBounce.Attach(_clearAll, () => Animate); // macOS 27's glass gives under a press (the user's "A")
         _fixed.Add((_clearAll, 13, false));
         Body.Children.Add(_clearAll);
 
+        var mon = Monitors.Primary();
         _scroll = new ScrollViewer
         {
             Content = _list, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Focusable = false,
-            MaxHeight = Math.Max(160, SystemParameters.WorkArea.Height - 420), // the calendar and the margins below
+            MaxHeight = Math.Max(160, mon.Work.Height / mon.Scale - 420), // the calendar and the margins below
         };
         MacScrollBar.Apply(_scroll, () => Animate);
         SmoothScroll.Attach(_scroll, () => Animate);
@@ -119,6 +124,8 @@ public sealed class NotificationCenterPanel : PanelPopup
             Child = new TextBlock { Text = s["nc.settings"], FontSize = 12 }, Padding = new Thickness(16, 5, 16, 6), CornerRadius = new CornerRadius(14),
             Background = Brushes.Transparent, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 12, 0, 2),
         };
+        settings.MouseEnter += (_, _) => settings.Background = _hover;
+        settings.MouseLeave += (_, _) => settings.Background = Brushes.Transparent;
         settings.MouseLeftButtonUp += (_, e) => { e.Handled = true; _close(); CommandRunner.Launch("ms-settings:notifications"); };
         KeyNav.SetRun(settings, () => { _close(); CommandRunner.Launch("ms-settings:notifications"); }); // D2
         GlassBounce.Attach(settings, () => Animate);
@@ -142,12 +149,31 @@ public sealed class NotificationCenterPanel : PanelPopup
     {
         // None while they are being cleared: a read before they are gone brings them all back (the clear reads after).
         if (_clearing) return;
-        // The latest read wins: an earlier one that ends after it would bring back a notification just dismissed.
+        // The latest read wins: advance generation before waiting on pending clear/dismisses so older reads cannot resurrect removed cards.
         int read = ++_reads;
-        string access = _sv.Access();
+        // Wait for an in-flight ClearAll or background Dismiss from this or a previous panel instance so removed notices are not resurrected.
+        if (_pendingClear is { IsCompleted: false } pending)
+        {
+            try { await pending; } catch (Exception) { }
+            if (_closed || _clearing || read != _reads) return;
+        }
+        while (_pendingDismisses.Count > 0)
+        {
+            var batch = _pendingDismisses.ToArray();
+            try { await Task.WhenAll(batch); } catch (Exception) { }
+            if (_closed || _clearing || read != _reads) return;
+        }
+        var accessTask = _sv.Access();
+        var dndTask = _sv.DoNotDisturb();
+        string access = await accessTask;
+        bool? dnd = await dndTask;
+        if (read != _reads || _closed) return;
+        bool dndOn = dnd == true;
+        bool dndChanged = dndOn != _dnd;
+        _dnd = _lastDnd = dndOn;
         if (access != "Allowed")
         {
-            bool changed = AccessProblem != access || !_read;
+            bool changed = AccessProblem != access || !_read || dndChanged;
             AccessProblem = access;
             _read = true;
             _lastRead = null;
@@ -167,8 +193,8 @@ public sealed class NotificationCenterPanel : PanelPopup
         // stays the bell).
         bool same = _shownIds != null && items.Select(i => i.Id).SequenceEqual(_shownIds);
         bool icons = _missingIcons && _iconRetries < 3;
-        if (same && !icons) return;
-        if (same) _iconRetries++;
+        if (same && !icons && !dndChanged) return;
+        if (same && icons) _iconRetries++;
         ShowWhenUp();
     }
 
@@ -206,6 +232,8 @@ public sealed class NotificationCenterPanel : PanelPopup
     /// </summary>
     void ShowList()
     {
+        _leaves++;
+        _leaving.Clear();
         var before = ListMotion.Take(_list);
         var oldParts = _parts.ToList();
         Fill();
@@ -216,6 +244,9 @@ public sealed class NotificationCenterPanel : PanelPopup
     /// <summary>How far a card that came slides down as it grows in (DIPs).</summary>
     public const double ComeFrom = 10;
 
+    readonly Dictionary<string, FrameworkElement> _groupHeads = new();
+    readonly Dictionary<uint, string> _cardGroups = new();
+
     void Fill()
     {
         _missingIcons = false;
@@ -224,8 +255,10 @@ public sealed class NotificationCenterPanel : PanelPopup
         Cards.Clear();
         DismissButtons.Clear();
         MoreButtons.Clear();
+        _groupHeads.Clear();
+        _cardGroups.Clear();
         _shownIds = AccessProblem == null && _read ? _items.Select(i => i.Id).ToArray() : null;
-        if (_sv.DoNotDisturb() == true)
+        if (_dnd)
         {
             var dnd = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 0, 4, 8), Tag = DndLine };
             dnd.Children.Add(Glyphs.Fill(Glyphs.Moon, 13, _accent));
@@ -263,7 +296,14 @@ public sealed class NotificationCenterPanel : PanelPopup
             groupHead.Children.Add(clear);
             if (open)
             {
-                var less = OnWallpaper(new TextBlock { Text = _s["nc.showLess"], FontSize = 11.5, Foreground = Dim, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 8, 0) });
+                var lessLabel = OnWallpaper(new TextBlock { Text = _s["nc.showLess"], FontSize = 11.5, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center });
+                var less = new Border
+                {
+                    Child = lessLabel, CornerRadius = new CornerRadius(8), Padding = new Thickness(6, 2, 6, 3),
+                    Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 6, 0),
+                };
+                less.MouseEnter += (_, _) => less.Background = _hover;
+                less.MouseLeave += (_, _) => less.Background = Brushes.Transparent;
                 less.MouseLeftButtonUp += (_, e) => { e.Handled = true; _expanded.Remove(key); ShowList(); };
                 KeyNav.SetRun(less, () => { _expanded.Remove(key); ShowList(); }); // D2
                 GlassBounce.Attach(less, () => Animate);
@@ -272,9 +312,14 @@ public sealed class NotificationCenterPanel : PanelPopup
             }
             groupHead.Children.Add(OnWallpaper(new TextBlock { Text = g.App.Length > 0 ? g.App : _s["nc.unknownApp"], FontSize = 12, FontWeight = FontWeights.SemiBold, Foreground = Text, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis }));
             _list.Children.Add(ListMotion.Keyed(groupHead, "app:" + key));
+            _groupHeads[key] = groupHead;
             groupParts.Add(groupHead);
             var shown = open ? g.Items : g.Items.Take(ShownPerApp).ToList();
-            foreach (var n in shown) _list.Children.Add(ListMotion.Keyed(Card(n, now), "card:" + n.Id));
+            foreach (var n in shown)
+            {
+                _cardGroups[n.Id] = key;
+                _list.Children.Add(ListMotion.Keyed(Card(n, now), "card:" + n.Id));
+            }
             if (!open && g.Items.Count > ShownPerApp)
             {
                 var more = new Border { Background = Brushes.Transparent, CornerRadius = new CornerRadius(12), Padding = new Thickness(14, 4, 14, 5), Margin = new Thickness(0, 0, 0, 8), HorizontalAlignment = HorizontalAlignment.Center,
@@ -306,10 +351,21 @@ public sealed class NotificationCenterPanel : PanelPopup
         foreach (var (e, r, s) in _fixed) yield return new Piece(e, r, s);
     }
 
+    static readonly System.Windows.Media.Effects.DropShadowEffect
+        DarkWallpaperShadow = FreezeShadow(Colors.Black),
+        LightWallpaperShadow = FreezeShadow(Colors.White);
+
+    static System.Windows.Media.Effects.DropShadowEffect FreezeShadow(Color c)
+    {
+        var e = new System.Windows.Media.Effects.DropShadowEffect { Color = c, BlurRadius = 6, ShadowDepth = 0, Opacity = 0.7 };
+        e.Freeze();
+        return e;
+    }
+
     /// <summary>Words on the wallpaper itself (an app's name): a soft shadow of the other tone under them, to read on any wallpaper.</summary>
     T OnWallpaper<T>(T e) where T : UIElement
     {
-        e.Effect = new System.Windows.Media.Effects.DropShadowEffect { Color = _t.Dark ? Colors.Black : Colors.White, BlurRadius = 6, ShadowDepth = 0, Opacity = 0.7 };
+        e.Effect = _t.Dark ? DarkWallpaperShadow : LightWallpaperShadow;
         return e;
     }
 
@@ -322,25 +378,42 @@ public sealed class NotificationCenterPanel : PanelPopup
         return b;
     }
 
+    static readonly RectangleGeometry IconClip = FreezeClip();
+
+    static RectangleGeometry FreezeClip()
+    {
+        var g = new RectangleGeometry(new Rect(0, 0, 28, 28), 6.5, 6.5);
+        g.Freeze();
+        return g;
+    }
+
     /// <summary>A notification: the app's icon, its title and text, when; × under the pointer; a click opens the app.</summary>
     Border Card(Notice n, DateTimeOffset now)
     {
         var img = _sv.Icon(n.AppId, n.App);
         if (img == null && n.AppId.Length > 0) _missingIcons = true;
-        var icon = img != null ? (FrameworkElement)new Image { Source = img, Width = 28, Height = 28 }
-            : new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(7), Background = _hover, Child = Glyphs.Stroke(Glyphs.Bell, 15, Text, 1.4) };
+        FrameworkElement icon;
+        if (img != null)
+        {
+            var pic = new Image { Source = img, Width = 28, Height = 28, Clip = IconClip };
+            RenderOptions.SetBitmapScalingMode(pic, BitmapScalingMode.HighQuality);
+            icon = pic;
+        }
+        else icon = new Border { Width = 28, Height = 28, CornerRadius = new CornerRadius(7), Background = _hover, Child = Glyphs.Stroke(Glyphs.Bell, 15, Text, 1.4) };
         icon.VerticalAlignment = VerticalAlignment.Top;
         icon.Margin = new Thickness(0, 1, 10, 0);
         var when = new TextBlock { Text = NotificationGroups.When(n.Created, now, _s), FontSize = 11, Foreground = Dim, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(8, 1, 0, 0) };
         var dismiss = SmallButton(Glyphs.Cross, () => Dismiss([n.Id]));
         dismiss.VerticalAlignment = VerticalAlignment.Top;
         dismiss.Visibility = Visibility.Hidden;
+        dismiss.Opacity = 0;
+        dismiss.IsHitTestVisible = false;
         var right = new Grid { VerticalAlignment = VerticalAlignment.Top };
         right.Children.Add(when);
         right.Children.Add(dismiss);
         var words = new StackPanel();
         words.Children.Add(new TextBlock { Text = n.Title.Length > 0 ? n.Title : n.App, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
-        if (n.Body.Length > 0) words.Children.Add(new TextBlock { Text = n.Body, FontSize = 12, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 50, Margin = new Thickness(0, 1, 0, 0) });
+        if (n.Body.Length > 0) words.Children.Add(new TextBlock { Text = n.Body, FontSize = 12, Opacity = 0.88, TextWrapping = TextWrapping.Wrap, TextTrimming = TextTrimming.CharacterEllipsis, MaxHeight = 50, Margin = new Thickness(0, 1, 0, 0) });
         var dock = new DockPanel { LastChildFill = true };
         DockPanel.SetDock(icon, System.Windows.Controls.Dock.Left);
         DockPanel.SetDock(right, System.Windows.Controls.Dock.Right);
@@ -350,8 +423,41 @@ public sealed class NotificationCenterPanel : PanelPopup
         var card = new Border { Background = Brushes.Transparent, CornerRadius = new CornerRadius(GlassShape.Card), Padding = new Thickness(12, 10, 12, 10), Margin = new Thickness(0, 0, 0, 8), Child = dock };
         _parts.Add((card, GlassShape.Card, true));
         GlassBounce.Attach(card, () => Animate);
-        card.MouseEnter += (_, _) => { dismiss.Visibility = Visibility.Visible; when.Visibility = Visibility.Hidden; };
-        card.MouseLeave += (_, _) => { dismiss.Visibility = Visibility.Hidden; when.Visibility = Visibility.Visible; };
+        bool cardHover = false;
+        card.MouseEnter += (_, _) =>
+        {
+            cardHover = true;
+            dismiss.Visibility = Visibility.Visible;
+            dismiss.IsHitTestVisible = true;
+            if (!Animate)
+            {
+                Tween.Stop(dismiss, OpacityProperty);
+                Tween.Stop(when, OpacityProperty);
+                dismiss.Opacity = 1;
+                when.Opacity = 0;
+                when.Visibility = Visibility.Hidden;
+                return;
+            }
+            Tween.Together(100, [new(dismiss, OpacityProperty, 1.0, Tween.Out), new(when, OpacityProperty, 0.0, Tween.Out)],
+                () => { if (cardHover) when.Visibility = Visibility.Hidden; });
+        };
+        card.MouseLeave += (_, _) =>
+        {
+            cardHover = false;
+            dismiss.IsHitTestVisible = false;
+            when.Visibility = Visibility.Visible;
+            if (!Animate)
+            {
+                Tween.Stop(dismiss, OpacityProperty);
+                Tween.Stop(when, OpacityProperty);
+                dismiss.Opacity = 0;
+                when.Opacity = 1;
+                dismiss.Visibility = Visibility.Hidden;
+                return;
+            }
+            Tween.Together(100, [new(dismiss, OpacityProperty, 0.0, Tween.Out), new(when, OpacityProperty, 1.0, Tween.Out)],
+                () => { if (!cardHover) dismiss.Visibility = Visibility.Hidden; });
+        };
         // A tray balloon is answered by its icon's number, its app's path not needed (one whose path could not be read
         // never heard its click).
         bool opens = n.AppId.Length > 0 || Frostbar.Core.Shell.BalloonList.IsBalloon(n.Id);
@@ -394,17 +500,44 @@ public sealed class NotificationCenterPanel : PanelPopup
         };
     }
 
+    static readonly List<Task> _pendingDismisses = new();
+
+    static async void TrackDismiss(Task removeTask)
+    {
+        _pendingDismisses.Add(removeTask);
+        try { await removeTask; }
+        catch (Exception) { }
+        finally { _pendingDismisses.Remove(removeTask); }
+    }
+
     /// <param name="alsoGoing">The rest of what goes with them (a whole app's line and its "more").</param>
     void Dismiss(IReadOnlyList<uint> ids, IReadOnlyList<FrameworkElement>? alsoGoing = null)
     {
-        foreach (var id in ids) _sv.Remove(id);
-        _items = _lastRead = _items.Where(i => !ids.Contains(i.Id)).ToList();
-        var going = ids.Where(Cards.ContainsKey).ToDictionary(id => id, id => Cards[id]);
+        _reads++; // invalidate any in-flight read started before these items were dismissed
+        var removeTask = _sv.Remove(ids);
+        if (!removeTask.IsCompleted) TrackDismiss(removeTask);
+        var removed = ids.ToHashSet();
+        _items = _lastRead = _items.Where(i => !removed.Contains(i.Id)).ToList();
+        var going = new Dictionary<uint, Border>();
+        var extra = alsoGoing != null ? new List<FrameworkElement>(alsoGoing) : new List<FrameworkElement>();
+        var touchedGroups = new HashSet<string>();
+        foreach (var id in ids)
+        {
+            if (Cards.Remove(id, out var card)) going[id] = card;
+            if (_cardGroups.Remove(id, out var gkey)) touchedGroups.Add(gkey);
+        }
+        // If dismissing the last notification in a group, animate the group header out alongside it.
+        foreach (var gkey in touchedGroups)
+        {
+            bool anyLeft = _items.Any(i => (i.AppId.Length > 0 ? i.AppId : i.App) == gkey);
+            if (!anyLeft && _groupHeads.Remove(gkey, out var head) && !extra.Contains(head))
+                extra.Add(head);
+        }
         if (!Animate || going.Count == 0) { ShowList(); _ = ReadAsync(); return; }
         // The list shows what is left already: a read that agrees makes nothing again while they go.
-        _shownIds = _shownIds?.Where(id => !ids.Contains(id)).ToArray();
+        _shownIds = _shownIds?.Where(id => !removed.Contains(id)).ToArray();
         foreach (var (id, card) in going) _leaving[id] = card;
-        Leave([.. going.Values, .. alsoGoing ?? []]);
+        Leave([.. going.Values, .. extra]);
         _ = ReadAsync();
     }
 
@@ -418,6 +551,9 @@ public sealed class NotificationCenterPanel : PanelPopup
         _clearing = true;
         _reads++; // a read on its way has them all
         var going = Cards.ToDictionary(kv => kv.Key, kv => kv.Value);
+        Cards.Clear();
+        _cardGroups.Clear();
+        _groupHeads.Clear();
         _items = _lastRead = [];
         if (!Animate || going.Count == 0) ShowList();
         else
@@ -426,11 +562,18 @@ public sealed class NotificationCenterPanel : PanelPopup
             foreach (var (id, card) in going) _leaving[id] = card;
             Leave([.. _list.Children.OfType<FrameworkElement>().Where(e => !Equals(e.Tag, DndLine))]); // "Do Not Disturb is on" stays
         }
-        try { await _sv.Clear(); }
-        finally { _clearing = false; }
+        Task clearTask = _sv.Clear();
+        _pendingClear = clearTask;
+        try { await clearTask; }
+        finally
+        {
+            if (ReferenceEquals(_pendingClear, clearTask)) _pendingClear = null;
+            _clearing = false;
+        }
         if (!_closed) _ = ReadAsync();
     }
 
+    static Task? _pendingClear;
     bool _clearing;
 
     const string DndLine = "dnd";
@@ -509,16 +652,23 @@ public sealed class NotificationCenterPanel : PanelPopup
                 foreach (var (d, name) in JapaneseHolidays.Of(year)) holidays[d] = name;
 
         var head = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 6) };
-        var arrows = new StackPanel { Orientation = Orientation.Horizontal };
+        var arrows = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
         arrows.Children.Add(Arrow(Glyphs.Back, () => TurnMonth(-1)));
-        var todayButton = new TextBlock { Text = _s["nc.today"], FontSize = 11.5, Foreground = Dim, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 4, 0) };
+        var todayButton = new Border
+        {
+            Child = new TextBlock { Text = _s["nc.today"], FontSize = 11.5, Foreground = Dim, VerticalAlignment = VerticalAlignment.Center },
+            CornerRadius = new CornerRadius(9), Padding = new Thickness(7, 2, 7, 3), Background = Brushes.Transparent,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(2, 0, 2, 0),
+        };
+        todayButton.MouseEnter += (_, _) => todayButton.Background = _hover;
+        todayButton.MouseLeave += (_, _) => todayButton.Background = Brushes.Transparent;
         todayButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; TurnMonth(0); };
         KeyNav.SetRun(todayButton, () => TurnMonth(0)); // D2
         arrows.Children.Add(todayButton);
         arrows.Children.Add(Arrow(Glyphs.Chevron, () => TurnMonth(1)));
         DockPanel.SetDock(arrows, System.Windows.Controls.Dock.Right);
         head.Children.Add(arrows);
-        head.Children.Add(new TextBlock { Text = first.ToString(japanese ? "yyyy年 M月" : "MMMM yyyy", culture), FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
+        head.Children.Add(new TextBlock { Text = first.ToString(japanese ? "yyyy年 M月" : "MMMM yyyy", culture), FontSize = 13.5, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center });
         _calendar.Children.Add(head);
 
         var grid = new UniformGrid { Columns = 7 };
@@ -526,19 +676,21 @@ public sealed class NotificationCenterPanel : PanelPopup
         for (int i = 0; i < 7; i++)
         {
             var name = culture.DateTimeFormat.GetShortestDayName((DayOfWeek)i);
-            grid.Children.Add(new TextBlock { Text = name, FontSize = 11, Foreground = i == 0 ? _red : Dim, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 4) });
+            grid.Children.Add(new TextBlock { Text = name, FontSize = 10.5, FontWeight = FontWeights.SemiBold, Foreground = i == 0 ? _red : Dim, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 4) });
         }
         for (int i = 0; i < weeks * 7; i++)
         {
             var d = start.AddDays(i);
             bool inMonth = d.Month == first.Month;
             bool red = d.DayOfWeek == DayOfWeek.Sunday || holidays.ContainsKey(d);
+            bool isToday = d == today;
             var number = new TextBlock
             {
-                Text = d.Day.ToString(), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                Foreground = d == today ? Brushes.White : red ? _red : Text,
+                Text = d.Day.ToString(), FontSize = 12, FontWeight = isToday ? FontWeights.SemiBold : FontWeights.Normal,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                Foreground = isToday ? Brushes.White : red ? _red : Text,
             };
-            var cell = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(13), Child = number, Background = d == today ? _red : Brushes.Transparent, Opacity = inMonth ? 1 : 0.35 };
+            var cell = new Border { Width = 26, Height = 26, CornerRadius = new CornerRadius(13), Child = number, Background = isToday ? _red : Brushes.Transparent, Opacity = inMonth ? 1 : 0.35 };
             PressLight.SetOff(cell, true); // a day does nothing pressed (C4)
             if (holidays.TryGetValue(d, out var holiday)) cell.ToolTip = holiday;
             grid.Children.Add(cell);
@@ -546,8 +698,13 @@ public sealed class NotificationCenterPanel : PanelPopup
         _calendar.Children.Add(grid);
 
         // This month's holidays under the grid.
-        foreach (var (d, name) in holidays.Where(h => h.Key.Year == first.Year && h.Key.Month == first.Month))
-            _calendar.Children.Add(new TextBlock { Text = $"{d.ToString("M/d (ddd)", culture)}  {name}", FontSize = 11.5, Foreground = Dim, Margin = new Thickness(2, 4, 0, 0) });
+        var monthHolidays = holidays.Where(h => h.Key.Year == first.Year && h.Key.Month == first.Month).ToList();
+        if (monthHolidays.Count > 0)
+        {
+            _calendar.Children.Add(new Border { Height = 1, Background = Dim, Opacity = 0.25, Margin = new Thickness(0, 8, 0, 4) });
+            foreach (var (d, name) in monthHolidays)
+                _calendar.Children.Add(new TextBlock { Text = $"{d.ToString("M/d (ddd)", culture)}  {name}", FontSize = 11.5, Foreground = Dim, Margin = new Thickness(2, 2, 0, 0) });
+        }
     }
 
     Border Arrow(Geometry glyph, Action click)

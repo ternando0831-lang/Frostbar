@@ -41,93 +41,162 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
     public float TopSlope { get; init; }
 
     /// <summary>
-    /// The rim as Apple's own glass shows it (HIG Materials: the regular glass over a dark picture and over a light one,
-    /// measured on the pictures, 2026-11-06; <see cref="Rim"/>): just inside the edge a bright line, what is there lifted
-    /// towards white by up to <see cref="Specular"/> (0.49 measured on the top rim over the dark picture), about
-    /// <see cref="LinePx"/> wide; the edge's own pixel a dark line, what is outside it darkened (0.46–0.77 of it measured),
-    /// taken by <see cref="Contact"/>. macOS 27's "darkened edge along with brighter specular highlights". Before, the
-    /// edge was lit by what is around it (0.10 + 0.6 × its brightness): over the dark wallpaper +10 of 255 where Apple's
-    /// is +117, and light glass alone had an edge shade (0.14 × the brightness around).
+    /// Optical bevel &amp; diagonal specular rim (Amir Mushich high-order bevel fold + VaneAILab convex dome and
+    /// dual-direction Fresnel, redesigned 2026-12-13): no opaque dark border line (<see cref="Contact"/> = 0 by default)
+    /// and no uniform chalky white ring. A feathered specular highlight concentrates on opposite diagonal corners
+    /// (top-left key light and bottom-right bounce) and fades smoothly along flat edges.
     /// </summary>
     public float Specular { get; init; }
     public float Contact { get; init; }
     public float LinePx { get; init; }
 
-    /// <summary>What the dark line keeps of what is darker, the glass or what is outside it (measured 0.46–0.77, 0.6 typical).</summary>
+    /// <summary>Fraction of centre <see cref="Frost"/> retained at the outermost bevel edge (0–1): keeps bevel fold refraction crisp.</summary>
+    public float EdgeFrost { get; init; }
+
+    /// <summary>Presence weight (0–1) for the glass body's subtle crystalline veil, thickness absorption, dome sheen, and bright-bg whisper.</summary>
+    public float BodyPresence { get; init; }
+
+    /// <summary>Legacy multiplier when <see cref="Contact"/> is explicitly overridden above 0.</summary>
     public const float ContactKeeps = 0.58f;
 
+    /// <summary>Base key-light normal direction at rest (top-left, screen Y down).</summary>
+    public const float KeyLightX = -0.622f, KeyLightY = -0.783f;
+
+    /// <summary>Key-light direction rotated by <see cref="LightTurn"/>.</summary>
+    public (float x, float y) KeyLightDir()
+    {
+        if (LightTurn == 0) return (KeyLightX, KeyLightY);
+        float s = MathF.Sin(LightTurn), c = MathF.Cos(LightTurn);
+        return (KeyLightX * c - KeyLightY * s, KeyLightX * s + KeyLightY * c);
+    }
+
     /// <summary>
-    /// How much the rim lifts a pixel towards white and how much its dark line takes it (0–1 each), <paramref name="depth"/>
-    /// pixels in from the edge (a pixel's centre: 0.5 the outermost) on a rim whose normal's y is <paramref name="ny"/>
-    /// (-1 the top rim, 1 the bottom). The bright line is lit most on the top rim, 0.82 of that on the bottom and 0.4 on
-    /// the sides (measured 1, 0.78 and 0.40), in between by the normal's y cubed (0.56–0.62 measured at 45°). As the
-    /// shader does (LensGpu's ps, which must agree).
+    /// Diagonal two-pole rim weighting for a rim normal (<paramref name="nx"/>, <paramref name="ny"/>) and optional
+    /// standalone corner weight <paramref name="cornerBias"/> (0.28–1): sharp razor peaks on top-left and bottom-right
+    /// corners while fading smoothly to a whisper-thin 0.09 hairline along flat sides.
     /// </summary>
-    public (float lift, float contact) Rim(float depth, float ny)
+    public float RimWeight(float nx, float ny, float cornerBias = 1f)
+    {
+        var (lx, ly) = KeyLightDir();
+        float ndA = Math.Clamp(nx * lx + ny * ly, 0f, 1f);
+        float ndB = Math.Clamp(-(nx * lx + ny * ly), 0f, 1f);
+        float ang = MathF.Pow(ndA, 3.0f) + 0.70f * MathF.Pow(ndB, 3.4f);
+        return 0.09f + 0.91f * ang * cornerBias;
+    }
+
+    /// <summary>
+    /// Feathered specular lift and (optional legacy) contact weight at <paramref name="depth"/> pixels from the edge.
+    /// Accepts scalar <paramref name="ny"/> (projected onto vertical normal (0, ny)) for compatibility.
+    /// </summary>
+    public (float lift, float contact) Rim(float depth, float ny) =>
+        Rim(depth, MathF.Sqrt(Math.Max(0, 1 - ny * ny)) * (ny < 0 ? -1f : 1f), ny);
+
+    /// <summary>Feathered specular lift and contact weight for full normal (<paramref name="nx"/>, <paramref name="ny"/>).</summary>
+    public (float lift, float contact) Rim(float depth, float nx, float ny, float cornerBias = 1f)
     {
         if (Specular <= 0 && Contact <= 0) return (0, 0);
-        return (Specular * Lit(ny) * LineAt(depth), Contact * DarkAt(depth));
+        return (Specular * RimWeight(nx, ny, cornerBias) * LineAt(depth), Contact * DarkAt(depth));
     }
 
     /// <summary>
     /// Four points across a pixel (a rotated grid, in pixels from its middle) the rim's lines are taken at
-    /// (<see cref="Rim(ReadOnlySpan{float}, float)"/>). The lines are under a pixel wide: taken at a pixel's middle alone,
-    /// they stepped a pixel at a time along a rounded corner (2026-11-08, the user's "ギザギザを直す"; seen enlarged on
-    /// Lab's picture of the Dock, which draws as the shader does).
+    /// (<see cref="Rim(ReadOnlySpan{float}, float)"/>). Prevents single-pixel stepping on rounded corners.
     /// </summary>
     public static readonly (float x, float y)[] RimSamples = [(0.125f, 0.375f), (-0.375f, 0.125f), (-0.125f, -0.375f), (0.375f, -0.125f)];
 
-    /// <summary>
-    /// <see cref="Rim(float, float)"/> over a pixel: the mean of its lines at <paramref name="depths"/> (the pixel's depth at
-    /// each of <see cref="RimSamples"/>), each made as strong as one point gives it on a straight rim (where the mean of a
-    /// line under a pixel wide is less). As the shader does.
-    /// </summary>
-    public (float lift, float contact) Rim(ReadOnlySpan<float> depths, float ny)
+    /// <summary>4-sample pixel-antialiased rim mask (0–1) for <paramref name="depths"/>.</summary>
+    public (float rimMask, float edgeMask) RimMasks(ReadOnlySpan<float> depths)
     {
-        if (Specular <= 0 && Contact <= 0) return (0, 0);
-        float line = 0, dark = 0, lineStraight = 0, darkStraight = 0, c0 = 1 + 0.5f * Math.Max(LinePx, 0.5f);
+        float line = 0, dark = 0, lineStraight = 0, darkStraight = 0;
+        float w = Math.Max(LinePx, 0.50f), c0 = 1.18f + 0.28f * w;
         foreach (float d in depths) { line += LineAt(d); dark += DarkAt(d); }
         foreach (var s in RimSamples) { lineStraight += LineAt(c0 + s.y); darkStraight += DarkAt(0.5f + s.y); }
-        line = Math.Min(1, line / depths.Length / (lineStraight / RimSamples.Length));
-        dark = Math.Min(1, dark / depths.Length / (darkStraight / RimSamples.Length));
-        return (Specular * Lit(ny) * line, Contact * dark);
+        return (Math.Min(1f, line / Math.Max(lineStraight, 1e-4f)), Math.Min(1f, dark / Math.Max(darkStraight, 1e-4f)));
     }
 
-    static float Lit(float ny)
+    /// <summary><see cref="Rim(float, float)"/> averaged across <see cref="RimSamples"/>.</summary>
+    public (float lift, float contact) Rim(ReadOnlySpan<float> depths, float ny) =>
+        Rim(depths, MathF.Sqrt(Math.Max(0, 1 - ny * ny)) * (ny < 0 ? -1f : 1f), ny);
+
+    /// <summary>Full-normal 4-sample specular lift and optional contact weight.</summary>
+    public (float lift, float contact) Rim(ReadOnlySpan<float> depths, float nx, float ny, float cornerBias = 1f)
     {
-        float v = Math.Min(1, Math.Abs(ny));
-        return 0.4f + (ny < 0 ? 0.6f : 0.42f) * v * v * v;
+        if (Specular <= 0 && Contact <= 0) return (0, 0);
+        var (rimMask, edgeMask) = RimMasks(depths);
+        return (Specular * RimWeight(nx, ny, cornerBias) * rimMask, Contact * edgeMask);
     }
 
-    /// <summary>The bright line, <paramref name="depth"/> pixels in: a sharp rise to its middle, a softer fall inside.</summary>
+    /// <summary>Razor-crisp ~1px crystalline specular ribbon centred ~1.4px inside the outer AA edge to prevent arc stair-stepping.</summary>
     float LineAt(float depth)
     {
-        float w = Math.Max(LinePx, 0.5f), c0 = 1 + 0.5f * w;
-        return depth < c0 ? MathF.Exp(-MathF.Pow((c0 - depth) / (0.55f * w), 2)) : MathF.Exp(-(depth - c0) / w);
+        float w = Math.Max(LinePx, 0.50f), c0 = 1.18f + 0.28f * w;
+        float q = (depth - c0) / (0.58f * w);
+        return depth < c0 ? MathF.Exp(-q * q) : MathF.Exp(-(depth - c0) / (0.82f * w));
     }
 
-    /// <summary>The dark line: whole on the edge's own pixel, gone 1.25 pixels in.</summary>
+    /// <summary>Outer 1-pixel edge mask (used for bright-background cool whisper and optional legacy contact).</summary>
     static float DarkAt(float depth) => Math.Clamp((1.25f - depth) / 0.75f, 0, 1);
 
     /// <summary>
-    /// A pixel of the glass <paramref name="col"/> with its rim (<see cref="Rim"/>): lifted towards white, then darkened
-    /// towards <see cref="ContactKeeps"/> of the darker of it and <paramref name="outside"/> (what lies just outside the
-    /// rim). As the shader does.
+    /// Applies the feathered diagonal specular edge (adaptive to backdrop luminance so dark glass never gets a
+    /// chalky white border) and bright-background cool glass whisper (no hard black outline). Matches LensGpu's ps.
     /// </summary>
     public (float r, float g, float b) AtRim((float r, float g, float b) col, (float r, float g, float b) outside, float depth, float ny) =>
-        WithRim(col, outside, Rim(depth, ny));
+        AtRim(col, outside, depth, MathF.Sqrt(Math.Max(0, 1 - ny * ny)) * (ny < 0 ? -1f : 1f), ny, 1f);
 
-    /// <summary><see cref="AtRim(ValueTuple{float, float, float}, ValueTuple{float, float, float}, float, float)"/> over a pixel (<see cref="Rim(ReadOnlySpan{float}, float)"/>). As the shader does.</summary>
+    public (float r, float g, float b) AtRim((float r, float g, float b) col, (float r, float g, float b) outside, float depth, float nx, float ny, float cornerBias = 1f) =>
+        WithRim(col, outside, LineAt(depth), DarkAt(depth), nx, ny, cornerBias);
+
     public (float r, float g, float b) AtRim((float r, float g, float b) col, (float r, float g, float b) outside, ReadOnlySpan<float> depths, float ny) =>
-        WithRim(col, outside, Rim(depths, ny));
+        AtRim(col, outside, depths, MathF.Sqrt(Math.Max(0, 1 - ny * ny)) * (ny < 0 ? -1f : 1f), ny, 1f);
 
-    static (float r, float g, float b) WithRim((float r, float g, float b) col, (float r, float g, float b) outside, (float lift, float contact) rim)
+    public (float r, float g, float b) AtRim((float r, float g, float b) col, (float r, float g, float b) outside, ReadOnlySpan<float> depths, float nx, float ny, float cornerBias = 1f)
     {
-        var (lift, contact) = rim;
-        float L(float c) => c + (1 - c) * lift;
-        (float r, float g, float b) c = (L(col.r), L(col.g), L(col.b));
-        float D(float a, float o) => a + (Math.Min(a, o) * ContactKeeps - a) * contact;
-        return (D(c.r, outside.r), D(c.g, outside.g), D(c.b, outside.b));
+        var (rimMask, edgeMask) = RimMasks(depths);
+        return WithRim(col, outside, rimMask, edgeMask, nx, ny, cornerBias);
+    }
+
+    (float r, float g, float b) WithRim((float r, float g, float b) col, (float r, float g, float b) outside, float rimMask, float edgeMask, float nx, float ny, float cornerBias)
+    {
+        static float SmoothStep(float e0, float e1, float x) { float t = Math.Clamp((x - e0) / (e1 - e0), 0, 1); return t * t * (3 - 2 * t); }
+        float r = col.r, g = col.g, b = col.b;
+        float colLuma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        float envLuma = 0.2126f * outside.r + 0.7152f * outside.g + 0.0722f * outside.b;
+        float envMax = Math.Max(outside.r, Math.Max(outside.g, outside.b));
+        if (!Dark && BodyPresence > 0)
+        {
+            var (lx, ly) = KeyLightDir();
+            float ndA = Math.Clamp(nx * lx + ny * ly, 0f, 1f);
+            float ndB = Math.Clamp(-(nx * lx + ny * ly), 0f, 1f);
+            float brightBg = SmoothStep(0.65f, 0.94f, envLuma);
+            float shadowSide = 1f - Math.Clamp(ndA * 1.15f + ndB * 0.65f, 0f, 1f);
+            float whisper = brightBg * (0.04f + 0.16f * shadowSide) * rimMask * BodyPresence;
+            r += (r * 0.82f - r) * whisper;
+            g += (g * 0.88f - g) * whisper;
+            b += (b * 0.96f - b) * whisper;
+        }
+        if (Specular > 0)
+        {
+            float lit = RimWeight(nx, ny, cornerBias);
+            float localBright = Math.Max(colLuma, envLuma);
+            float adapt = Dark ? 0.74f + 0.26f * SmoothStep(0.04f, 0.45f, localBright) : 1f;
+            float specAmt = Math.Clamp(Specular * lit * adapt * rimMask, 0f, 1f);
+            float er = envMax > 0.04f ? outside.r / envMax : 0.94f;
+            float eg = envMax > 0.04f ? outside.g / envMax : 0.97f;
+            float eb = envMax > 0.04f ? outside.b / envMax : 1.00f;
+            float sr = 1f + (er - 1f) * 0.10f, sg = 1f + (eg - 1f) * 0.10f, sb = 1f + (eb - 1f) * 0.10f;
+            r += (sr - r) * specAmt;
+            g += (sg - g) * specAmt;
+            b += (sb - b) * specAmt;
+        }
+        if (Contact > 0)
+        {
+            float c = Contact * edgeMask;
+            r += (Math.Min(r, outside.r) * ContactKeeps - r) * c;
+            g += (Math.Min(g, outside.g) * ContactKeeps - g) * c;
+            b += (Math.Min(b, outside.b) * ContactKeeps - b) * c;
+        }
+        return (r, g, b);
     }
 
     /// <summary>
@@ -167,23 +236,21 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
     public float RimBend { get; init; }
     public float RimWidth { get; init; }
 
-    /// <summary><see cref="RimBend"/> and <see cref="RimWidth"/> on a large plate, DIPs.</summary>
-    public const float RimBendMost = 24, RimWidthMost = 12;
+    /// <summary><see cref="RimBend"/> and <see cref="RimWidth"/> on a large plate, DIPs (Amir Mushich 0.727 bend/width fold ratio).</summary>
+    public const float RimBendMost = 16, RimWidthMost = 22;
+    /// <summary>High-order falloff exponent matching Amir Mushich's crisp optical bevel fold without double-folding small text.</summary>
+    public const float BevelExponent = 3.8f;
 
     /// <summary>
-    /// Where the light falls from, radians (0: from above, as the glass rests): the rim's bright line and the band
-    /// inside it are lit by the rim's normal turned by this. A plate coming by its lens (<see cref="At"/>) has it turned
-    /// by <see cref="MaterializeTurn"/> at nothing and none when it is there: the light travels round the rim to the top
-    /// as the glass arrives, and away as it goes (Apple, WWDC25 "Meet Liquid Glass": lights move, "causing light to
-    /// travel around the material, defining its silhouette"; the user's "アニメーションも足りないものすべて追加",
-    /// 2026-11-10).
+    /// Where the light falls from, radians (0: at rest, top-left diagonal key light): the diagonal specular edge and
+    /// caustic rim band rotate by this as a plate materializes.
     /// </summary>
     public float LightTurn { get; init; }
 
-    /// <summary>How far round the rim the light is when a plate begins to come (radians: 100°, from the left rim to the top).</summary>
+    /// <summary>How far round the rim the light is when a plate begins to come (radians: 100°).</summary>
     public const float MaterializeTurn = 1.75f;
 
-    /// <summary>The y of a rim's normal as the light sees it: the normal turned by <see cref="LightTurn"/>. As the shader does.</summary>
+    /// <summary>The y of a rim's normal as the light sees it: the normal turned by <see cref="LightTurn"/>.</summary>
     public float TurnedY(float nx, float ny) => LightTurn == 0 ? ny : nx * MathF.Sin(LightTurn) + ny * MathF.Cos(LightTurn);
 
     /// <summary>How far in the rim reads <paramref name="depth"/> pixels from the edge. As the shader does.</summary>
@@ -191,7 +258,7 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
     {
         if (RimBend <= 0 || RimWidth <= 0) return 0;
         float k = Math.Clamp(1 - depth / RimWidth, 0, 1);
-        return RimBend * k * k;
+        return RimBend * MathF.Pow(k, Math.Max(Squeeze, 1f));
     }
 
     /// <summary>The coarsest level of the smooth pyramid a frost of <paramref name="frost"/> pixels reads (0: the picture itself). As the shader chooses.</summary>
@@ -223,52 +290,53 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
     (float small, float large) KneeBy { get; init; }
     (float small, float large) SlopeBy { get; init; }
     (float small, float large) SmearBy { get; init; }
+    (float small, float large) EdgeFrostBy { get; init; }
 
     /// <summary>The look of a style at a scale (1.25 at 125%) in dark or light glass; the values below are in DIPs.</summary>
     public static LensLook For(LensStyle style, double scale, bool dark = true) => style switch
     {
-        // The Dock: clearer (4 DIPs of frost).
-        LensStyle.Clear => Gathering(scale, dark, frostSmall: 4, frostLarge: 4, magnifySmall: 1.12f, magnifyLarge: 1.12f),
-        // Menus, panels and the Control Center's pieces: 9 DIPs of frost on a piece, 14 on a menu, a flatter dome there.
-        LensStyle.Frosted => Gathering(scale, dark, frostSmall: 9, frostLarge: 14, magnifySmall: 1.12f, magnifyLarge: 1.05f),
+        // Clear glass (Dock / crystal cards): near-zero frost, minimal tone compression so colours stay crystal clear.
+        LensStyle.Clear => Gathering(scale, dark, clear: true, frostSmall: 0.35f, frostLarge: 0.35f, magnifySmall: 1.05f, magnifyLarge: 1.03f, dispersion: 0.052f, edgeFrost: (0.0f, 0.0f)),
+        // Frosted glass (Control Center pieces & menus): calm legible core clarifying sharply in the outer 3–5px optical crystal bevel.
+        LensStyle.Frosted => Gathering(scale, dark, clear: false, frostSmall: 5.0f, frostLarge: 9.5f, magnifySmall: 1.06f, magnifyLarge: 1.02f, dispersion: 0.044f, edgeFrost: (0.0f, 0.0f)),
         _ => default,
     };
 
-    static LensLook Gathering(double scale, bool dark, float frostSmall, float frostLarge, float magnifySmall, float magnifyLarge)
+    static LensLook Gathering(double scale, bool dark, bool clear, float frostSmall, float frostLarge, float magnifySmall, float magnifyLarge, float dispersion, (float small, float large) edgeFrost)
     {
         float bezel = Px(30, scale), frost = Px(frostSmall, scale);
-        var gain = dark ? (1.35f, 1.05f) : (1.25f, 1.0f);
-        // Light glass raises the dark more on a large plate: a menu over a dark wallpaper came out a dull mid grey (its
-        // floor at 0.70; 2026-10-19). Apple's light menus stay light over anything.
-        var knee = dark ? (0.34f, 0.24f) : (0.72f, 0.84f);
-        var slope = dark ? (0.3f, 0.25f) : (0.3f, 0.25f);
-        return new LensLook(bezel, RimPull * bezel, 0.12f, frost, LodFor(frost), 1.6f)
+        var gain = clear ? (1.03f, 1.01f) : (dark ? (1.08f, 1.01f) : (1.04f, 1.00f));
+        var sat = clear ? (1.16f, 1.10f) : (1.24f, 1.10f);
+        var knee = clear
+            ? (dark ? (0.64f, 0.56f) : (0.26f, 0.30f))
+            : (dark ? (0.36f, 0.26f) : (0.74f, 0.85f));
+        var slope = clear
+            ? (0.58f, 0.50f)
+            : (0.28f, 0.22f);
+        return new LensLook(bezel, 0f, dispersion, frost, LodFor(frost), sat.Item1)
         {
-            Magnify = magnifySmall, Squeeze = 3, Gain = gain.Item1, Roll = 1, Dither = 1,
+            Magnify = magnifySmall, Squeeze = BevelExponent, Gain = gain.Item1, Roll = 1, Dither = 1,
             RimBend = Px(RimBendMost, scale), RimWidth = Px(RimWidthMost, scale),
+            EdgeFrost = edgeFrost.small, BodyPresence = 1f,
             Knee = knee.Item1, Slope = slope.Item1, Dark = dark,
-            Top = dark ? 1 : 0.88f, TopSlope = dark ? 1 : 0.45f,
-            Specular = 0.5f, Contact = 1, LinePx = Px(0.75, scale),
-            Fresnel = 0.22f, FresnelWidth = Px(4, scale), Smear = Px(7, scale), Contrast = 0.95f, EnvOffset = Px(4, scale),
+            Top = dark ? 1 : (clear ? 0.885f : 0.875f), TopSlope = dark ? 1 : 0.28f,
+            Specular = 0.84f, Contact = 0f, LinePx = Px(0.74, scale),
+            Fresnel = dark ? 0.26f : 0.30f, FresnelWidth = Px(2.8, scale), Smear = 0f, Contrast = clear ? 0.99f : 0.97f, EnvOffset = Px(2.0, scale),
             Scale = (float)scale, BezelMost = 30, FrostSmall = frostSmall, FrostLarge = frostLarge, MagnifySmall = magnifySmall, MagnifyLarge = magnifyLarge,
-            GainBy = gain, SaturationBy = (1.6f, 1.25f), KneeBy = knee, SlopeBy = slope, SmearBy = (7, 3),
+            GainBy = gain, SaturationBy = sat, KneeBy = knee, SlopeBy = slope, SmearBy = (0, 0), EdgeFrostBy = edgeFrost,
         };
     }
 
     static float Between((float small, float large) v, float k) => v.small + (v.large - v.small) * k;
 
-    /// <summary>How far the rim's last pixels read beyond it, as a part of the bezel.</summary>
-    const float RimPull = 0.08f;
-
     static float Px(double dip, double scale) => (float)(dip * scale);
 
-    /// <summary>The mip level to frost on: its texels about a third of the frost (a 13-point disc on it stays smooth).</summary>
-    static float LodFor(float frostPx) => frostPx <= 0 ? 0 : Math.Clamp(MathF.Round(MathF.Log2(frostPx / 3)), 0, 3);
+    /// <summary>The mip level to read outer environment light on.</summary>
+    static float LodFor(float frostPx) => frostPx <= 0 ? 0 : Math.Clamp(MathF.Round(MathF.Log2(Math.Max(frostPx, 3f) / 3f)), 0, 3);
 
     /// <summary>
-    /// The look on a plate whose shorter side is <paramref name="side"/> pixels: a whole dome up to the bezel's most (a
-    /// 60-DIP circle is all dome, as Apple's are), and between a small plate's frost, magnification and gathered light
-    /// and a large one's (calmer).
+    /// Fits the optical look to a plate whose shorter side is <paramref name="side"/> pixels: caps bevel width inside
+    /// half the plate and preserves the 0.727 bend/width ratio so fold refraction stays clean without double-folding text.
     /// </summary>
     public LensLook Fit(double side)
     {
@@ -276,23 +344,24 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
         float k = (float)Math.Clamp((side / Scale - 70) / 110, 0, 1);
         float bezel = (float)Math.Min(BezelMost * Scale, side / 2);
         float frost = (FrostSmall + (FrostLarge - FrostSmall) * k) * Scale;
+        float halfSide = (float)(side * 0.5);
+        float rimWidth = RimBend <= 0 ? 0 : Math.Min(Px(RimWidthMost, Scale), halfSide * 0.76f);
+        float rimBend = RimBend <= 0 ? 0 : Math.Min(Px(RimBendMost, Scale), rimWidth * (RimBendMost / RimWidthMost));
         return this with
         {
-            Bezel = bezel, Strength = RimPull * bezel, Frost = frost, Lod = LodFor(frost),
+            Bezel = bezel, Strength = 0f, Frost = frost, Lod = LodFor(frost),
             Magnify = MagnifySmall + (MagnifyLarge - MagnifySmall) * k,
             Gain = Between(GainBy, k), Saturation = Between(SaturationBy, k), Knee = Between(KneeBy, k), Slope = Between(SlopeBy, k),
             Smear = Between(SmearBy, k) * Scale,
-            RimBend = RimBend <= 0 ? 0 : (float)Math.Min(RimBendMost * Scale, 0.4 * side),
-            RimWidth = RimBend <= 0 ? 0 : (float)Math.Min(RimWidthMost * Scale, 0.2 * side),
+            EdgeFrost = Between(EdgeFrostBy, k),
+            RimBend = rimBend,
+            RimWidth = rimWidth,
         };
     }
 
     /// <summary>
-    /// The look part of the way in, <paramref name="presence"/> 0–1: Liquid Glass materializing, its light bending and
-    /// lensing brought in by degrees instead of a fade (Apple, WWDC25 "Meet Liquid Glass"; the user's "A レンズの強さで
-    /// 実体化", 2026-10-23). At 0 every term leaves what is behind as it is: no bend and no split, no frost on the
-    /// full-size picture, saturation, contrast and gain 1, nothing rolled off, the knee's and top's slopes 1 (they keep
-    /// what they are given), no light at the rim and no dark line: the plate is not there. At 1 it is this look.
+    /// The look part of the way in, <paramref name="presence"/> 0–1: at 0 every term is identity so the backdrop passes
+    /// through untouched; at 1 it is this full Liquid Glass look.
     /// </summary>
     public LensLook At(double presence)
     {
@@ -303,7 +372,7 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
         {
             Strength = Strength * p, Dispersion = Dispersion * p, Frost = Frost * p, Lod = Lod * p, Smear = Smear * p, RimBend = RimBend * p,
             Saturation = Toward1(Saturation), Contrast = Toward1(Contrast), Gain = Toward1(Gain), Magnify = Toward1(Magnify),
-            Slope = Toward1(Slope), TopSlope = Toward1(TopSlope), Roll = Roll * p, Dither = Dither * p,
+            Slope = Toward1(Slope), TopSlope = Toward1(TopSlope), Roll = Roll * p, Dither = Dither * p, BodyPresence = BodyPresence * p,
             Fresnel = Fresnel * p, Specular = Specular * p, Contact = Contact * p,
             LightTurn = LightTurn + MaterializeTurn * (1 - p),
         };
@@ -347,7 +416,7 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
     /// desktop pet's window moving just above the Dock the lens was drawn 137 times a minute for 13, the idle shell
     /// taking 1.5% of a core for 0.36% (idle-cpu lens, the version before beside it; 13 and 0.40% with this reach).
     /// </summary>
-    public int Reach => Strength <= 0 && Frost <= 0 ? 0
+    public int Reach => Strength <= 0 && Frost <= 0 && RimBend <= 0 ? 0
         : (int)Math.Ceiling(Math.Max(Strength * (1 + Dispersion) + 2 * SigmaPerFrost * Frost + (1 << FrostLevel(Frost)) + Smear / 4,
             EnvOffset + (1 << ((int)Lod + 1))) + 2);
 }
@@ -361,6 +430,118 @@ public readonly record struct LensLook(float Bezel, float Strength, float Disper
 /// reach) it touches; the shell drawing beside a plate (an icon bouncing above the Dock) reaches it too, a drawing
 /// each time, and its echo is inside the plate.
 /// </summary>
+/// <summary>
+/// Tracks which monitor screen rectangles have already been copied into <see cref="LensGpu"/>'s screen texture and
+/// pyramid for a captured frame (<see cref="_frameId"/>), merging nearby reads into a small batch so multi-piece
+/// panels (Control Center, Notification Center) copy once per frame instead of once per piece.
+/// </summary>
+public sealed class LensCopyTracker
+{
+    const int MergeGap = 24, MaxBatched = 8;
+
+    long _frameId = -1;
+    bool _whole;
+    readonly List<ScreenRect> _copied = new();
+
+    public void Reset()
+    {
+        _frameId = -1;
+        _whole = false;
+        _copied.Clear();
+    }
+
+    public void MarkWhole(long frameId)
+    {
+        _frameId = frameId;
+        _whole = true;
+        _copied.Clear();
+    }
+
+    public IReadOnlyList<ScreenRect> Uncovered(long frameId, IReadOnlyList<ScreenRect> reads)
+    {
+        if (frameId != _frameId)
+        {
+            _frameId = frameId;
+            _whole = false;
+            _copied.Clear();
+        }
+        if (_whole || reads.Count == 0) return [];
+
+        var missing = new List<ScreenRect>();
+        foreach (var r in reads)
+        {
+            if (LensDamage.Empty(r)) continue;
+            bool covered = false;
+            foreach (var c in _copied)
+                if (LensDamage.Inside(r, c)) { covered = true; break; }
+            if (!covered) missing.Add(r);
+        }
+        if (missing.Count == 0) return [];
+
+        var merged = new List<ScreenRect>(missing.Count);
+        foreach (var r in missing)
+        {
+            var cur = r;
+            bool combined;
+            do
+            {
+                combined = false;
+                for (int i = merged.Count - 1; i >= 0; i--)
+                {
+                    var m = merged[i];
+                    if (LensDamage.Meet(LensDamage.Grow(m, MergeGap), cur))
+                    {
+                        cur = Union(m, cur);
+                        merged.RemoveAt(i);
+                        combined = true;
+                    }
+                }
+            } while (combined);
+            merged.Add(cur);
+        }
+
+        while (merged.Count > MaxBatched)
+        {
+            int bestI = 0, bestJ = 1;
+            long bestWaste = long.MaxValue;
+            for (int i = 0; i < merged.Count; i++)
+                for (int j = i + 1; j < merged.Count; j++)
+                {
+                    var u = Union(merged[i], merged[j]);
+                    long waste = Area(u) - Area(merged[i]) - Area(merged[j]);
+                    if (waste < bestWaste) { bestWaste = waste; bestI = i; bestJ = j; }
+                }
+            merged[bestI] = Union(merged[bestI], merged[bestJ]);
+            merged.RemoveAt(bestJ);
+        }
+
+        _copied.AddRange(merged);
+        return merged;
+    }
+
+    static ScreenRect Union(ScreenRect a, ScreenRect b) =>
+        new(Math.Min(a.Left, b.Left), Math.Min(a.Top, b.Top), Math.Max(a.Right, b.Right), Math.Max(a.Bottom, b.Bottom));
+
+    static long Area(ScreenRect r) => Math.Max(0L, r.Right - r.Left) * Math.Max(0L, r.Bottom - r.Top);
+}
+
+/// <summary>
+/// Controls when a plate samples its backdrop luminance/deviation and whether readback should wait immediately
+/// (so panels and menus open in their adapted Dark/Light tone on frame 1 without contending with scaling animations).
+/// </summary>
+public static class LensToneSampling
+{
+    public static bool ShouldSample(bool hasTone, bool toneUnmeasured, bool hasBehind, bool growing, bool sameFrame, bool sameRect)
+    {
+        if (!hasTone && !hasBehind) return false;
+        if (hasTone && toneUnmeasured) return true;
+        if (growing) return false;
+        return !sameFrame || !sameRect;
+    }
+
+    public static bool NeedsImmediateRead(bool hasTone, bool toneUnmeasured) => hasTone && toneUnmeasured;
+}
+
 public static class LensDamage
 {
     /// <param name="changed">The frame's dirty rectangles.</param>
@@ -488,4 +669,140 @@ public static class LiquidJoin
         double t = Math.Clamp((x - from) / (to - from), 0, 1);
         return t * t * (3 - 2 * t);
     }
+}
+
+/// <summary>
+/// Screen capture backend powering Liquid Glass's lens.
+/// <see cref="Dda"/> uses DXGI Desktop Duplication with <c>WCA_EXCLUDED_FROM_DDA</c> so the shell's glass stays visible
+/// in screenshots and WGC screen sharing; <see cref="Wgc"/> falls back to Windows.Graphics.Capture with
+/// <c>WDA_EXCLUDEFROMCAPTURE</c>.
+/// </summary>
+public enum LensBackend { None, Dda, Wgc }
+
+/// <summary>Copy plan for updating the persistent DDA desktop texture from the latest acquired frame.</summary>
+public readonly record struct DdaCopyDecision(bool FullCopy, IReadOnlyList<ScreenRect> DirtyRegions);
+
+/// <summary>Result of matching a freshly enumerated DXGI output adapter against the D3D11 device's adapter LUID.</summary>
+public enum DdaAdapterMatch { Matched, DifferentAdapter, OutputNotFound }
+
+/// <summary>Classification of a DXGI Desktop Duplication open/acquire failure HRESULT.</summary>
+public enum DdaFailureKind
+{
+    /// <summary>The D3D11 device was removed/reset; request device check and keep DDA for the rebuilt device.</summary>
+    DeviceLost,
+    /// <summary>Temporary desktop unavailability (Win+L lock, UAC, sleep resume, session disconnect); retry with backoff.</summary>
+    TransientRetry,
+    /// <summary>The primary monitor handle/topology changed or output stayed absent during reopen; restart on the current primary monitor.</summary>
+    RestartMonitor,
+    /// <summary>Permanent incompatibility on this adapter/mode (e.g. DXGI_ERROR_UNSUPPORTED or WARP software device); fall back to WGC.</summary>
+    UnsupportedFallback,
+}
+
+/// <summary>
+/// Pure decisions for the DXGI Desktop Duplication lens backend: whether to copy the whole desktop or only clamped dirty
+/// rectangles, access-lost retry backoff, and detecting Hybrid GPU (Optimus) output redirection where a power-saving
+/// GPU preference is required so DDA binds to the display-driving adapter.
+/// </summary>
+public static class DdaCopyPlan
+{
+    public const int MaxDirtyRects = 24;
+
+    public static DdaCopyDecision Decide(bool hasBase, bool rectsCoalesced, int moveRectCount, IReadOnlyList<ScreenRect> dirtyRects, int width, int height)
+    {
+        if (width <= 0 || height <= 0) return new(false, []);
+        if (!hasBase || rectsCoalesced || moveRectCount > 0 || dirtyRects.Count == 0) return new(true, []);
+
+        var clamped = new List<ScreenRect>(dirtyRects.Count);
+        long area = 0;
+        long halfScreen = (long)width * height / 2;
+        for (int i = 0; i < dirtyRects.Count; i++)
+        {
+            var r = dirtyRects[i];
+            int l = Math.Clamp(r.Left, 0, width);
+            int t = Math.Clamp(r.Top, 0, height);
+            int ri = Math.Clamp(r.Right, 0, width);
+            int b = Math.Clamp(r.Bottom, 0, height);
+            if (ri <= l || b <= t) continue;
+            clamped.Add(new ScreenRect(l, t, ri, b));
+            if (clamped.Count > MaxDirtyRects) return new(true, []);
+            area += (long)(ri - l) * (b - t);
+            if (area >= halfScreen) return new(true, []);
+        }
+        return clamped.Count == 0 ? new(true, []) : new(false, clamped);
+    }
+
+    public static int BackoffMs(int consecutiveFailures) => consecutiveFailures switch
+    {
+        <= 0 => 100,
+        1 => 250,
+        2 => 500,
+        _ => 1000,
+    };
+
+    /// <summary>
+    /// Classifies an <c>IDXGIOutput1::DuplicateOutput</c> or acquisition failure so transient states (screen lock,
+    /// UAC secure desktop, sleep resume, monitor power-off / DisplayPort re-enumeration) and device loss never
+    /// permanently downgrade the lens to WGC.
+    /// </summary>
+    public static DdaFailureKind ClassifyOpenFailure(int hr, bool isSoftwareDevice)
+    {
+        if (isSoftwareDevice) return DdaFailureKind.UnsupportedFallback;
+        if (DeviceRecovery.IsLost(hr)) return DdaFailureKind.DeviceLost;
+        return unchecked((uint)hr) switch
+        {
+            0x80070005u /* E_ACCESSDENIED */
+            or 0x887A0026u /* DXGI_ERROR_ACCESS_LOST */
+            or 0x887A0022u /* DXGI_ERROR_NOT_CURRENTLY_AVAILABLE */
+            or 0x887A0028u /* DXGI_ERROR_SESSION_DISCONNECTED */
+            or 0x887A0002u /* DXGI_ERROR_NOT_FOUND: output temporarily absent during DP reconnect/power-off */ => DdaFailureKind.TransientRetry,
+            _ => DdaFailureKind.UnsupportedFallback,
+        };
+    }
+
+    /// <summary>
+    /// Classifies an <c>OpenDdaOnDevice</c> failure while reopening an already-running DDA session (after sleep,
+    /// DisplayPort reconnect, or monitor hot-plug). <c>DXGI_ERROR_NOT_FOUND</c> restarts immediately when the primary
+    /// HMONITOR changed, and otherwise stays in <see cref="DdaFailureKind.TransientRetry"/> (1 s backoff) for as long
+    /// as the monitor remains powered off or re-enumerating.
+    /// </summary>
+    public static DdaFailureKind ClassifyReopenFailure(int hr, bool primaryMonitorChanged)
+    {
+        if (DeviceRecovery.IsLost(hr)) return DdaFailureKind.DeviceLost;
+        if (unchecked((uint)hr) == 0x887A0002u /* DXGI_ERROR_NOT_FOUND */)
+            return primaryMonitorChanged ? DdaFailureKind.RestartMonitor : DdaFailureKind.TransientRetry;
+        return ClassifyOpenFailure(hr, isSoftwareDevice: false);
+    }
+
+    /// <summary>
+    /// Matches a freshly enumerated DXGI output's adapter LUID against the D3D11 device's adapter LUID so cross-GPU
+    /// mismatches report <see cref="DdaAdapterMatch.DifferentAdapter"/> (unsupported) separately from temporary output
+    /// absence (<see cref="DdaAdapterMatch.OutputNotFound"/>).
+    /// </summary>
+    public static DdaAdapterMatch MatchOutputAdapter(long deviceLuid, long outputAdapterLuid, bool outputFound)
+    {
+        if (!outputFound) return DdaAdapterMatch.OutputNotFound;
+        return deviceLuid == outputAdapterLuid ? DdaAdapterMatch.Matched : DdaAdapterMatch.DifferentAdapter;
+    }
+
+    /// <summary>
+    /// True when the GDI primary display device's PCI vendor/device differs from the DXGI adapter that enumerates the
+    /// primary output (Optimus / Hybrid Graphics redirecting outputs onto the discrete GPU, causing DuplicateOutput to
+    /// fail with DXGI_ERROR_UNSUPPORTED).
+    /// </summary>
+    public static bool NeedsPowerSavingGpuPreference(uint gdiVendor, uint gdiDevice, uint dxgiVendor, uint dxgiDevice) =>
+        gdiVendor != 0 && dxgiVendor != 0 && (gdiVendor != dxgiVendor || gdiDevice != dxgiDevice);
+
+    /// <summary>
+    /// True when an acquired DDA frame carries an actual desktop image present (<c>LastPresentTime &gt; 0</c>).
+    /// Frames with <c>LastPresentTime == 0</c> are pointer-only or uninitialized notifications whose texture must not be
+    /// copied into the persistent desktop buffer.
+    /// </summary>
+    public static bool HasDesktopUpdate(long lastPresentTime) => lastPresentTime > 0;
+
+    /// <summary>
+    /// True when <c>DXGI_OUTPUT_DESC.Rotation</c> is unrotated (<c>DXGI_MODE_ROTATION_UNSPECIFIED = 0</c> or
+    /// <c>DXGI_MODE_ROTATION_IDENTITY = 1</c>). Rotated outputs (90°/180°/270°) emit unrotated DDA textures whose
+    /// dimensions/orientation differ from desktop coordinates, so the lens safely falls back to WGC there.
+    /// </summary>
+    public static bool IsSupportedRotation(int dxgiModeRotation) => dxgiModeRotation is 0 or 1;
 }

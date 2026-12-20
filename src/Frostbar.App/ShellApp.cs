@@ -56,6 +56,8 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     TaskbarHider? _hider;
     AppBarHost? _appBars;
     FullScreenDetector? _fullScreen;
+    IDisposable? _desktopWatch;
+    DispatcherTimer? _desktopSettle;
     AppIdentity? _identity;
     ForegroundTracker? _front;
     RoomWatch? _room;
@@ -67,7 +69,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     BackgroundTicker? _ticker;
     Heartbeat? _heartbeat;
     IntPtr _explorerTaskbar;
-    Window? _dockReservation;
+    HwndSource? _dockReservation;
     /// <summary>The Dock's strip along its edge (the bottom, or a side); none with auto-hide.</summary>
     AppBarHost.Bar? _dockBar;
     /// <summary>The menu bar's strip at the top; none while the bar hides always (stage 5-1).</summary>
@@ -83,6 +85,9 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     SettingsSaver _saver = null!;
     Overview.OverviewController? _overview;
     HotCorners.HotCornerWatcher? _corners;
+    Frostbar.Platform.Dwm.SpaceTransition? _spaceTransition;
+    volatile IReadOnlyList<Guid> _desktopOrderCache = [];
+    int _refreshingDesktopOrder;
     long _catalogAt = long.MinValue / 2;
     bool _catalogLoading;
     List<AppsFolder.Entry>? _catalog;
@@ -136,8 +141,12 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         AppDomain.CurrentDomain.UnhandledException += (_, ev) => { Log.Error("unhandled exception", ev.ExceptionObject as Exception); EmergencyRestore(); };
         TaskScheduler.UnobservedTaskException += (_, ev) => { Log.Warn("unobserved task exception", ev.Exception); ev.SetObserved(); };
         // What Windows asks for: Restart Manager's "close this program" (another program's installer or update; the
-        // session goes on) is not the user signing out (2026-10-16: the Claude app's update closed the shell for good).
+        // session goes on) is not the user signing out (2026-10-16: the Claude app's update closed the shell for good),
+        // and a cancelled sign-out (WM_QUERYENDSESSION followed by WM_ENDSESSION with wParam=0) must leave the shell alive.
         _endSession = new EndSessionWatch();
+        _endSession.Queried += flags => Log.Info($"session end queried: {EndSession.Describe(flags)} (waiting for WM_ENDSESSION)");
+        _endSession.Cancelled += flags => Log.Info($"session ending cancelled: {EndSession.Describe(flags)}: staying running");
+        _endSession.Ending += OnEndSession;
         SessionEnding += (_, _) => OnSessionEnding();
         try { Start(); }
         catch (Exception ex) { Log.Error("start failed", ex); Stop(1, clean: false); }
@@ -175,9 +184,21 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     void Start()
     {
         bool fresh = !File.Exists(AppPaths.SettingsFile);
-        // The settings are read off the UI thread while WPF makes its first window here (the message window, which needs
-        // none of them): on their own the read took 81–85 ms and the window 179–190 ms (2026-10-16, a Release build).
+        bool lensWanted = !(_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_LENS") == "off");
+        if (_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_LENS_BACKEND") is { } backendOpt)
+        {
+            Frostbar.Platform.Dwm.LensCapture.ForcedBackend = backendOpt.ToLowerInvariant() switch
+            {
+                "dda" => Frostbar.Core.Shell.LensBackend.Dda,
+                "wgc" => Frostbar.Core.Shell.LensBackend.Wgc,
+                _ => null,
+            };
+        }
+        // The settings, hardware D3D11 device, and lens support check run off the UI thread while WPF makes its first
+        // window here (the message window, which needs none of them): keeps D3D11CreateDevice off the UI thread.
         var reading = Task.Run(() => SettingsStore.Load(AppPaths.SettingsFile));
+        var lensProbe = lensWanted ? Task.Run(Frostbar.Platform.Dwm.LensCapture.Probe) : null;
+        Frostbar.Platform.Dwm.SurfaceFactory.PrecreateHardwareDevice(Monitors.Primary());
         WarmUpOffTheUiThread();
         _messages = new MessageWindow();
         Mark("message window");
@@ -242,7 +263,8 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _theme = new ThemeService(Dispatcher, _messages);
         ApplyThemeChoices();
         Mark("theme");
-        ShellStyles.Install(this, _theme.Current); // tooltips and a field's right-click menu in the shell's look (C1)
+        // Paint resource brushes now (<1 ms); defer XamlReader.Parse for ToolTip/ContextMenu styles until idle or first window that needs them.
+        ShellStyles.Paint(this, _theme.Current);
         // The settings' pop-up lists and "…" menus on the menus' glass (C3).
         GlassList.Material = t => Materials.Menu(t, _settings.Appearance, (float)(GlassShape.Menu * (_monitor?.Scale ?? 1)));
         Mark("styles");
@@ -330,6 +352,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         Mark("app grid");
         _overview = new Overview.OverviewController(Monitors.Primary(), _settings, _theme, _identity, () => _bar?.Strings ?? strings,
             () => _bar != null ? Native.FrameBounds(_bar.Window.Handle) : default, () => _dock?.Raise(), Dispatcher);
+        _overview.OpeningOrSwitching += () => _spaceTransition?.Abort();
         if (_onlyAppsIn is { } only) _overview.MayActOn = h => SpecGuard.Allows(only, Native.ProcessPath(Native.AppOrWindowProcessId(h)), isDesktop: false);
         Mark("overview");
         _ = LoadAppCatalog();
@@ -343,6 +366,13 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _messages.SettingChanged += area => { if (area == "TraySettings") _hider?.CheckNow(); };
         _appBars.Placed += b => { if (b == _dockBar) _dock?.StandOn(DockEdgePx()); };
         _fullScreen.Changed += OnFullScreen;
+        _spaceTransition = new Frostbar.Platform.Dwm.SpaceTransition(Dispatcher);
+        _desktopWatch = VirtualDesktops.WatchCurrent(id =>
+        {
+            long switchedQpc = Frostbar.Platform.Dwm.SpaceTransition.NowQpcTicks();
+            Dispatcher.BeginInvoke(DispatcherPriority.Render, () => OnVirtualDesktopChanged(id, switchedQpc));
+        });
+        RefreshDesktopOrderAsync();
         _theme.Changed += ApplyTheme;
         // Windows' dark mode by itself and the light/dark wallpapers (stage 4-3). A spec's shell switches a dark mode of
         // its own and keeps a wallpaper of its own (with --diag only), so that no spec changes the user's.
@@ -355,10 +385,10 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         // Or Windows' own, of the one app a spec posts as (nc-clear: "Clear All" through Windows, never the user's).
         if (_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_NOTICES") is { } noticesOf && noticesOf.StartsWith("app:", StringComparison.Ordinal))
             MenuBarController.SpecNoticesApp = noticesOf[4..];
-        // Liquid Glass's lens (ADR-016) reads the screen with the shell's glass left out of capture, so a spec's photos
-        // would not show it: a spec's shell goes without it unless the spec asks (FROSTBAR_E2E_LENS=on; the specs set off).
-        bool lensWanted = !(_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_LENS") == "off");
-        Frostbar.Platform.Dwm.LensCapture.Available = lensWanted && Frostbar.Platform.Dwm.LensCapture.Supported();
+        // Liquid Glass's lens (ADR-016, S41): DDA + WCA_EXCLUDED_FROM_DDA keeps the shell's glass visible in screenshots;
+        // falls back to WGC + WDA_EXCLUDEFROMCAPTURE when DDA cannot bind. Specs disable it unless FROSTBAR_E2E_LENS=on.
+        var lensBackend = lensProbe != null ? lensProbe.GetAwaiter().GetResult() : Frostbar.Core.Shell.LensBackend.None;
+        Frostbar.Platform.Dwm.LensCapture.Available = lensBackend != Frostbar.Core.Shell.LensBackend.None;
         // A spec's rim ("<bright line>,<dark line>", 0–1 each): candidates photographed side by side.
         if (_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_LENS_RIM") is { } rimOf && rimOf.Split(',') is [var s, var c]
             && float.TryParse(s, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out float spec)
@@ -374,7 +404,24 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             Frostbar.Platform.Dwm.LensCapture.FastMs = Math.Clamp(paceMs, 1, 500);
         if (_o.Diag && int.TryParse(Environment.GetEnvironmentVariable("FROSTBAR_E2E_LENS_SMOOTH"), out int smoothMs))
             Frostbar.Platform.Dwm.LensCapture.SmoothMs = Math.Clamp(smoothMs, 1, 500);
-        Log.Info($"lens: {(Frostbar.Platform.Dwm.LensCapture.Available ? "available" : lensWanted ? "not available (no screen capture with dirty regions)" : "off for this spec")}");
+        string lensNote = lensBackend switch
+        {
+            Frostbar.Core.Shell.LensBackend.Dda => "available (dda, visible in screenshots)",
+            Frostbar.Core.Shell.LensBackend.Wgc => Frostbar.Platform.Dwm.LensCapture.HybridGpuNeedsPreference
+                ? "available (wgc fallback, excluded from screenshots; hybrid GPU needs power-saving GPU preference for DDA)"
+                : "available (wgc fallback, excluded from screenshots)",
+            _ => lensWanted ? "not available (no screen capture with dirty regions)" : "off for this spec",
+        };
+        Log.Info($"lens: {lensNote}");
+        // A spec's panels of pieces growing ("<ms>,<from>,<damping>,<glass by>,<content from>,<content by>": Core's
+        // Materializing): candidates filmed side by side (nc-appear).
+        if (_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_GROW") is { } growOf
+            && growOf.Split(',').Select(v => double.TryParse(v, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double d) ? d : double.NaN).ToArray() is [var gMs, var gFrom, var gDamping, var gGlass, var gContentFrom, var gContentBy]
+            && !new[] { gMs, gFrom, gDamping, gGlass, gContentFrom, gContentBy }.Any(double.IsNaN))
+            Menus.PanelPopup.SpecGrows = new Frostbar.Core.Shell.Materializing(gMs, gFrom, gDamping, gGlass, gContentFrom, gContentBy);
+        // A spec's glass with layers left out ("<name> <name>…": Plate.LeaveOut's, and "vivid"): what each costs DWM (nc-appear).
+        if (_o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_GLASS_OFF") is { Length: > 0 } glassOff)
+            Frostbar.Platform.Dwm.Plate.SpecLeftOut = glassOff.Split([' ', ','], StringSplitOptions.RemoveEmptyEntries);
         // Liquid Glass's knobs (glass while held), read at each press.
         GlassKnob.Enabled = () => _theme != null && _settings.Appearance.LiquidGlass && Materials.GlassPossible(_theme.Current, _settings.Appearance);
         GlassKnob.Animate = () => _theme?.Current.Animations ?? true;
@@ -409,8 +456,6 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             _explorerTaskbar = Taskbar.Primary();
             _trayAtStart = _settings.MenuBar.ShowTrayIcons;
             bool tray = _settings.MenuBar.ShowTrayIcons && !_o.NoTray;
-            if (tray) _hider.Protect(); // the tray takes WS_EX_TOPMOST off the taskbar: save it first (ADR-001)
-            Mark("taskbar saved");
             CreateShellWindows();
             CreateOverlays();
             Mark("overlays");
@@ -422,6 +467,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             _readyMs = _since.ElapsedMilliseconds;
             Log.Info($"ready in {_readyMs} ms");
             Log.Info("start-up steps (ms): " + StartSteps());
+            Dispatcher.BeginInvoke(DispatcherPriority.ApplicationIdle, () => { if (!_stopping && _theme != null) ShellStyles.Install(this, _theme.Current); });
             if (_o.Command == "show-settings") OpenSettings(); // started again from the settings (a language change)
             if (_welcomePending) OpenWelcome();
             else ReportSettingsProblem();
@@ -486,6 +532,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
 
     async Task StartTray()
     {
+        if (_hider is { IsHidden: false }) _hider.Protect(); // the tray takes WS_EX_TOPMOST off the taskbar: save it first (ADR-001)
         var sw = Stopwatch.StartNew();
         _tray = new TrayHost(Dispatcher, _ticker!);
         bool ok = await _tray.StartAsync();
@@ -704,6 +751,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _bar.OpenSettings = page => OpenSettings(page);
         _bar.Runner.Animations = () => _theme?.Current.Animations ?? true;
         _bar.Runner.TileMargins = () => _settings.Window.TileMargins;
+        _bar.Runner.MinimizeAnimated = h => _dock?.MinimizeWithGenie(h) == true; // into the Dock by the genie (the Dock made again keeps working: asked each time)
         // The status items the user shows and their order (stage 5-1); a drag on the bar (Ctrl held) saves its new order.
         _bar.Window.ArrangeItems(_settings.MenuBar.Items);
         _bar.Window.ItemsReordered += order =>
@@ -712,6 +760,8 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             ((Settings.ISettingsHost)this).Apply(Settings.SettingsArea.MenuBarItems);
         };
         _peek = new MenuBar.MenuBarPeek(_bar, _ticker!, Dispatcher, () => _theme?.Current.Animations ?? true);
+        _peek.KeepDown = () => _island?.HoldingBar == true;
+        if (_island != null) { _island.HoldReleased -= OnIslandHoldReleased; _island.HoldReleased += OnIslandHoldReleased; }
         _peek.ShownChanged += () => _overlays?.Relayout(); // the banners and the volume display stand under the bar, or at the top
         Mark("menu bar made");
         _bar.Window.Show();
@@ -740,11 +790,17 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             if (_bar == null || _stopping || _island != null) return;
             bool spec = _o.Diag && Environment.GetEnvironmentVariable("FROSTBAR_E2E_ISLAND") == "spec";
             _island = new Overlays.IslandHost(Dispatcher, () => _bar?.Strings ?? Strings.For(_settings.General.Language, System.Globalization.CultureInfo.CurrentUICulture), spec);
+            _island.HoldReleased += OnIslandHoldReleased;
             _island.Attach(_bar, _dock, _monitor!, _theme?.Current.Animations ?? true);
         });
+        // Reconnect an open settings window to the new bar's live services (after menu bar height change or display rebuild).
+        _settingsWindow?.RefreshPage();
+        // Drop any unadopted start-up precreated D3D11 device (e.g. if primary monitor changed mid-start).
+        Frostbar.Platform.Dwm.SurfaceFactory.ReleasePrecreated();
     }
 
     Overlays.IslandHost? _island;
+    void OnIslandHoldReleased() => _peek?.ReleaseHold();
 
     /// <summary>The bar, the Dock and the corners follow whether a full-screen app is in front of the primary monitor now.</summary>
     void SyncFullScreen()
@@ -778,6 +834,99 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _bar?.Menus.Close();
         _dock?.Menu.Close();
         _grid?.Menu.Close();
+    }
+
+    /// <summary>
+    /// Windows switched virtual desktops: close open menus/panels and refresh every subsystem whose state depends on
+    /// the current desktop (front app, fullscreen detection, Dock window flags, menu bar wallpaper tone, and Overview).
+    /// A short follow-up pass handles windows Explorer finishes uncloaking slightly after updating the registry.
+    /// </summary>
+    void OnVirtualDesktopChanged(Guid desktop, long switchedQpcTicks)
+    {
+        if (_stopping) return;
+        Log.Debug($"virtual desktop changed: {desktop}");
+        bool closedTransient = CloseTransientUiImmediately(includeOverview: false);
+        _spaceTransition?.OnExternalDesktopChanged(desktop, switchedQpcTicks, VirtualDesktops.Order(), _desktopOrderCache,
+            _theme?.Current.Animations ?? true, () => ReduceMotion.Calms("spaceSlide"), RaiseSpaceChrome, ExtraCaptureExcludeHandles,
+            beforeOverlay: () => CloseTransientUiImmediately(includeOverview: true), forceFreshCapture: closedTransient);
+        RefreshDesktopOrderAsync();
+        _front?.OnDesktopChanged();
+        _fullScreen?.DesktopChanged();
+        _spaceTransition?.RaiseChrome();
+        _dock?.OnDesktopChanged();
+        _bar?.Picture.CheckNow();
+        _overview?.OnDesktopChanged();
+        _desktopSettle ??= new DispatcherTimer(TimeSpan.FromMilliseconds(220), DispatcherPriority.Background, (s, _) =>
+        {
+            ((DispatcherTimer)s!).Stop();
+            if (_stopping) return;
+            _front?.OnDesktopChanged();
+            _dock?.OnDesktopChanged();
+            _bar?.Picture.CheckNow();
+            _overview?.OnDesktopChanged();
+        }, Dispatcher);
+        _desktopSettle.Stop();
+        _desktopSettle.Start();
+    }
+
+    /// <summary>
+    /// Hides transient shell surfaces (AppGrid, Search, popups, and any already-fading menus/stacks) immediately so
+    /// they never linger or raise over Space transitions. Returns true if any transient surface or fade was closed.
+    /// </summary>
+    bool CloseTransientUiImmediately(bool includeOverview = false)
+    {
+        bool closed = false;
+        if (includeOverview && _overview?.CloseImmediately() == true) closed = true;
+        if (_grid?.CloseImmediately() == true) closed = true;
+        if (_search?.CloseImmediately() == true) closed = true;
+        if (_bar?.Menus.CloseImmediately() == true) closed = true;
+        if (_dock?.Menu.CloseImmediately() == true) closed = true;
+        if (_grid?.Menu.CloseImmediately() == true) closed = true;
+        if (Common.Fades.CutShort()) closed = true;
+        return closed;
+    }
+
+    /// <summary>Shell windows without a <see cref="Frostbar.Platform.Dwm.WindowBackdrop"/> that must still be excluded from Space transition snapshots.</summary>
+    IEnumerable<IntPtr> ExtraCaptureExcludeHandles()
+    {
+        if (_island?.Window is { } w)
+        {
+            var h = new WindowInteropHelper(w).Handle;
+            if (h != IntPtr.Zero) yield return h;
+        }
+        if (_overview != null)
+        {
+            foreach (var h in _overview.ExtraWindowHandles()) yield return h;
+        }
+    }
+
+    /// <summary>Keeps the menu bar, Dynamic Island, and Dock above the Space transition overlay.</summary>
+    void RaiseSpaceChrome()
+    {
+        if (_bar is { Window: { IsVisible: true } w })
+        {
+            const uint flags = Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE;
+            if (w.BackdropHandle != IntPtr.Zero) Native.SetWindowPos(w.BackdropHandle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags);
+            if (w.Handle != IntPtr.Zero) Native.SetWindowPos(w.Handle, Native.HWND_TOPMOST, 0, 0, 0, 0, flags);
+        }
+        _island?.Raise();
+        _dock?.Raise();
+    }
+
+    /// <summary>Refreshes the live virtual desktop order off the UI thread as fallback when the registry list lags.</summary>
+    void RefreshDesktopOrderAsync()
+    {
+        if (_stopping || Interlocked.Exchange(ref _refreshingDesktopOrder, 1) != 0) return;
+        Task.Run(() =>
+        {
+            try
+            {
+                if (DesktopsInternal.Check() && DesktopsInternal.Desktops() is { Count: > 0 } list)
+                    _desktopOrderCache = [.. list.Select(d => d.Id)];
+            }
+            catch (Exception ex) { Log.Debug("virtual desktops: order refresh failed: " + ex.Message); }
+            finally { Volatile.Write(ref _refreshingDesktopOrder, 0); }
+        });
     }
 
     /// <summary>A hot corner's action (M7), or a shortcut's (with the window operations of stage 3-2).</summary>
@@ -903,28 +1052,28 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     }
 
     /// <summary>
-    /// The strip the Dock stands on, at the bottom or on its side (an app bar of a window never shown: M0 S3). Not with
-    /// auto-hide.
+    /// The strip the Dock stands on, at the bottom or on its side (an app bar of a lightweight hidden HwndSource: M0 S3).
+    /// Not with auto-hide.
     /// </summary>
     void ReserveDockStrip()
     {
         if (_dockBar != null || _appBars == null) return;
         uint edge = DockEdgeWanted switch { DockEdge.Left => Native.ABE_LEFT, DockEdge.Right => Native.ABE_RIGHT, _ => Native.ABE_BOTTOM };
-        _dockReservation = new Window
+        var p = new HwndSourceParameters("Frostbar.DockReservation")
         {
-            Title = "Frostbar.DockReservation", WindowStyle = WindowStyle.None, ShowInTaskbar = false, ShowActivated = false,
-            Width = 1, Height = 1, Left = -32000, Top = -32000,
+            WindowStyle = Native.WS_POPUP,
+            ExtendedWindowStyle = (int)(Native.WS_EX_TOOLWINDOW | Native.WS_EX_NOACTIVATE),
+            PositionX = -32000, PositionY = -32000, Width = 1, Height = 1,
         };
-        var h = new WindowInteropHelper(_dockReservation).EnsureHandle();
-        Native.AddExStyle(h, Native.WS_EX_NOACTIVATE | Native.WS_EX_TOOLWINDOW);
-        _dockBar = _appBars.Register(h, edge, DockReservationDip, _monitor.Handle, positionWindow: true);
+        _dockReservation = new HwndSource(p);
+        _dockBar = _appBars.Register(_dockReservation.Handle, edge, DockReservationDip, _monitor.Handle, positionWindow: true);
     }
 
     void ReleaseDockStrip()
     {
         if (_dockBar != null) _appBars?.Remove(_dockBar);
         _dockBar = null;
-        _dockReservation?.Close();
+        _dockReservation?.Dispose();
         _dockReservation = null;
     }
 
@@ -956,6 +1105,24 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             guarded != null && Environment.GetEnvironmentVariable("FROSTBAR_E2E_DOCK") == "spec" ? mayShowWindow : null);
         dock.OpenAppGrid = pressTime => { ClosePopups(); _grid?.Toggle(pressTime); };
         dock.ShowAllWindows = appId => { ClosePopups(); _overview?.Toggle(appId); };
+        dock.BeforeCrossDesktopLaunch = appId =>
+        {
+            if (_stopping || _spaceTransition == null || _monitor == null) return;
+            bool closedOverview = _overview?.CloseImmediately() == true;
+            RefreshDesktopOrderAsync();
+            _spaceTransition.ArmForLaunch(VirtualDesktops.Current(), appId, _monitor, _theme?.Current.Animations ?? true,
+                ExtraCaptureExcludeHandles, forceFreshCapture: closedOverview);
+        };
+        dock.WindowOpenedHere = appId => _spaceTransition?.CancelPendingForApp(appId, VirtualDesktops.Current());
+        dock.BeginExplicitDesktopSwitch = (from, to) =>
+        {
+            if (_stopping || _spaceTransition == null || _monitor == null) return null;
+            bool closedAny = CloseTransientUiImmediately(includeOverview: true);
+            RefreshDesktopOrderAsync();
+            return _spaceTransition.BeginExplicitSwitch(from, to, _monitor,
+                _theme?.Current.Animations ?? true, () => ReduceMotion.Calms("spaceSlide"), RaiseSpaceChrome, () => _desktopOrderCache,
+                ExtraCaptureExcludeHandles, forceFreshCapture: closedAny);
+        };
         // Apps opened from the app grid, the search, a stack or the recent items bounce in the Dock (or come forward when
         // they run): 2026-10-23, the user's "A どこから開いても跳ねる" and "macOS と同じく前面に出す".
         Frostbar.App.Menus.CommandRunner.Opening ??= (target, source) => _dock?.Launching(target, source) ?? false;
@@ -1032,13 +1199,14 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _topBar = null;
         _dockBar = null;
         _bar?.Dispose(); _bar = null;
-        _dockReservation?.Close(); _dockReservation = null;
+        _dockReservation?.Dispose(); _dockReservation = null;
         _dock?.Dispose(); _dock = null;
     }
 
     void ApplyTheme(ThemeSnapshot t)
     {
         ShellStyles.Paint(this, t);
+        if (!t.Animations) _spaceTransition?.Abort();
         _bar?.ApplyTheme(t);
         _dock?.ApplyTheme(t);
         if (_island != null) _island.Animations = t.Animations;
@@ -1057,11 +1225,14 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         if (_settingsWindow != null)
         {
             if (page != null) _settingsWindow.Show(page);
+            var hwnd = new WindowInteropHelper(_settingsWindow).Handle;
+            VirtualDesktops.MoveOwnWindowToCurrent(hwnd);
             if (_settingsWindow.WindowState == WindowState.Minimized) _settingsWindow.WindowState = WindowState.Normal;
-            WindowActions.ForceForeground(new WindowInteropHelper(_settingsWindow).Handle);
+            WindowActions.ForceForeground(hwnd);
             _settingsWindow.Activate();
             return;
         }
+        ShellStyles.EnsureInstalled(_theme.Current);
         var w = new Settings.SettingsWindow(this, _theme.Current, _bar.Strings, page);
         w.Closed += (_, _) => { if (_settingsWindow == w) _settingsWindow = null; };
         _settingsWindow = w;
@@ -1378,7 +1549,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     /// <summary>Starts the shell again (a new instance replaces this one), for a new language.</summary>
     void Relaunch(bool openSettings)
     {
-        if (_saveLater?.IsEnabled == true) SaveSettings();
+        if (_saveLater?.IsEnabled == true || _recentSave?.IsEnabled == true) SaveSettings();
         WaitForSaves(); // the new instance reads them at once
         string exe = Environment.ProcessPath ?? Path.Combine(AppContext.BaseDirectory, "Frostbar.exe");
         string args = string.Join(' ', new[] { _o.RelaunchArgs, "--replace", openSettings ? "--settings" : "" }.Where(s => s.Length > 0));
@@ -1392,7 +1563,16 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     void OpenWelcome()
     {
         if (_stopping || _theme == null) return;
-        if (_welcome != null) { _welcome.Activate(); return; }
+        if (_welcome != null)
+        {
+            var hwnd = new WindowInteropHelper(_welcome).Handle;
+            VirtualDesktops.MoveOwnWindowToCurrent(hwnd);
+            if (_welcome.WindowState == WindowState.Minimized) _welcome.WindowState = WindowState.Normal;
+            WindowActions.ForceForeground(hwnd);
+            _welcome.Activate();
+            return;
+        }
+        ShellStyles.EnsureInstalled(_theme.Current);
         var culture = System.Globalization.CultureInfo.CurrentUICulture;
         var w = new Settings.WelcomeWindow(_theme.Current, _settings.General.Language, lang => Strings.For(lang, culture),
             AppPaths.IsInstalledBuild || _o.HideTaskbar, AppPaths.IsInstalledBuild, WelcomeDone);
@@ -1453,6 +1633,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         // and the Dock at the bottom edge; after it the bar stands or waits as its hiding has it.
         PlaceBar(_monitor, again: fullScreen);
         _dock?.SetFullScreen(fullScreen);
+        if (!fullScreen) _spaceTransition?.RaiseChrome();
         if (fullScreen) _overlays?.ClearBanners(); // no banners over a full-screen app (they stay in the notification centre)
         _overlays?.Relayout(); // the volume display stands under the bar, or at the top while the bar is hidden
     }
@@ -1475,7 +1656,20 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         _dock?.OnExplorerRestarted();
         _volumeDisplay?.ExplorerRestarted(); // Windows' volume display is a new window now
         _fullScreen?.ExplorerRestarted(); // the old Explorer's "fullscreen" is not taken back by the new one
+        if (_taskband != null)
+        {
+            // Ask apps to re-send taskbar marks once TrayHost's 500 ms re-raise has put our Shell_TrayWnd back first.
+            _taskbandReask ??= new DispatcherTimer(TimeSpan.FromMilliseconds(800), DispatcherPriority.Background, (_, _) =>
+            {
+                _taskbandReask!.Stop();
+                if (!_stopping) _taskband?.AskAgain(WindowList.AppWindows());
+            }, Dispatcher);
+            _taskbandReask.Stop();
+            _taskbandReask.Start();
+        }
     }
+
+    DispatcherTimer? _taskbandReask;
 
     DispatcherTimer? _resumeSettle;
     int _resumes;
@@ -1543,8 +1737,13 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         var change = DisplayPlanner.Plan(_displays, now);
         Log.Info("displays: " + string.Join(", ", now.Select(d => $"{d.Device} {d.Bounds.Right - d.Bounds.Left}x{d.Bounds.Bottom - d.Bounds.Top} {d.Dpi} dpi{(d.Primary ? " primary" : "")}")) + $": {change}");
         if (now.Count > 0) _displays = now; // none for a moment (a monitor going away): compared with the last ones next time
-        if (change == DisplayChange.None) return;
+        if (change == DisplayChange.None)
+        {
+            if (now.Count > 0) Frostbar.Platform.Dwm.SurfaceFactory.DropUnused(now.Select(d => d.Device));
+            return;
+        }
         ClosePopups();
+        _spaceTransition?.Abort();
         var mon = Monitors.Primary();
         _monitor = mon;
         _grid?.MoveTo(mon);
@@ -1561,6 +1760,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             CreateShellWindows();
             _search?.Rescaled(Monitors.Primary().Scale);
             _overlays?.Relayout(barMadeAgain: true);
+            DropUnusedSurfaces();
             return;
         }
         _displaysReplaced++;
@@ -1573,6 +1773,13 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         if (_dockBar == null) _dock?.StandOn(DockEdgePx()); // auto-hide: on the work area's edge
         SyncFullScreen(); // the primary may be another monitor now, or the same with a new handle
         _overlays?.Relayout();
+        DropUnusedSurfaces();
+    }
+
+    static void DropUnusedSurfaces()
+    {
+        var active = Monitors.All();
+        if (active.Count > 0) Frostbar.Platform.Dwm.SurfaceFactory.DropUnused(active.Select(m => m.Device));
     }
 
     int _alertsAnswered;
@@ -1645,7 +1852,10 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
                 _bar.Runner.Run(item);
                 return _bar.Runner.LastResult;
             }
-            case "status" when _bar != null: _bar.OnStatus(arg, _bar.Window.StatusRect(arg)); return "ok";
+            case "status" when _bar != null:
+                _bar.Window.LastInputTime = 0; // no press: a time left by the pointer is not this opening's
+                _bar.OnStatus(arg, _bar.Window.StatusRect(arg));
+                return "ok";
             case "tray":
             {
                 // Exe names only: tooltips can carry personal text (mail subjects, names).
@@ -1795,6 +2005,14 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
             // returns the record ([frame time ms, offset DIP] pairs): how evenly a list moves from frame to frame.
             case "scroll-trace":
                 return JsonSerializer.Serialize(SmoothScroll.Trace(arg == "on").Select(p => new[] { Math.Round(p.ms, 2), Math.Round(p.offset, 2) }));
+            // "frame-trace on": what the UI thread does as a panel opens, noted (FrameTrace: the panel made and shown, the
+            // display clock's wakings, each step, the pieces placed); "take" returns the notes and goes on, "off" stops.
+            case "frame-trace" when arg is "on" or "take" or "off":
+                if (arg == "on") { Frostbar.Platform.Infrastructure.FrameTrace.Start(); return "ok"; }
+                return JsonSerializer.Serialize(Frostbar.Platform.Infrastructure.FrameTrace.Take(stop: arg == "off").Select(n => new
+                {
+                    ms = Math.Round(n.Ms, 2), what = n.What, took = Math.Round(n.Took, 2), t = double.IsNaN(n.T) ? (double?)null : Math.Round(n.T, 3),
+                }));
             case "view-state" when _bar != null: return JsonSerializer.Serialize(ViewPanelState());
             case "nc-state" when _bar != null: return JsonSerializer.Serialize(NotificationCenterState());
             // The banners and the volume display (stage 2), and Windows' own display as the shell keeps it.
@@ -2147,7 +2365,8 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
                 // at each call, a notice come took the id of the one before it, and the list saw that one stay (nc-motion,
                 // 2026-10-19).
                 notices.Clear();
-                foreach (var n in JsonDocument.Parse(arg.Length > 0 ? arg : "[]").RootElement.EnumerateArray())
+                using var doc = JsonDocument.Parse(arg.Length > 0 ? arg : "[]");
+                foreach (var n in doc.RootElement.EnumerateArray())
                 {
                     string Of(string key) => n.TryGetProperty(key, out var v) ? v.GetString() ?? "" : "";
                     int minutes = n.TryGetProperty("minutes", out var m) ? m.GetInt32() : 0;
@@ -2421,6 +2640,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
                 ((Settings.ISettingsHost)this).Apply(Settings.SettingsArea.Dock);
                 return _dock.AutoHideState();
             case "min-rect" when _dock != null: return _dock.MinRectState();
+            case "genie" when _dock != null: return JsonSerializer.Serialize(_dock.GenieState());
             case "dock-bouncing" when _dock != null:
                 // Cheap enough to poll every few milliseconds while timing a bounce.
                 return _dock.Window.Surface.Bouncing.Any() ? string.Join('|', _dock.Window.Surface.Bouncing) : "none";
@@ -2526,6 +2746,9 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
                 // Tests: start a program the way the Dock will (right after a click on our window, so Windows lets the
                 // new window take the foreground). "launch <exe>|<arguments>".
                 var a = arg.Split('|', 2);
+                string program = a[0].StartsWith(@"shell:AppsFolder\", StringComparison.OrdinalIgnoreCase) ? ShellApi.LinkTarget(a[0]) ?? a[0]
+                    : a[0].EndsWith(".lnk", StringComparison.OrdinalIgnoreCase) ? Platform.Apps.OpenWith.Resolve(a[0])?.path ?? a[0] : a[0];
+                if (_onlyAppsIn is { } only && !SpecGuard.Allows(only, program, isDesktop: false)) return "guarded";
                 Menus.CommandRunner.Launch(a[0], a.Length > 1 ? a[1] : null);
                 return "ok";
             }
@@ -2952,6 +3175,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         {
             open = p != null,
             item = new { Left = (int)Math.Round(item.Left * k), Top = (int)Math.Round(item.Top * k), Right = (int)Math.Round(item.Right * k), Bottom = (int)Math.Round(item.Bottom * k) },
+            lastOpen = bar.LastNotificationCenterOpen, // the press to its first frame, in parts (ms)
             panel = p == null ? null : ScreenPx(p),
             access = p?.AccessProblem,
             pieces = p?.PlacedPieces?.Count, // macOS 27's form: the glass pieces placed (cards, the calendar, the capsules)
@@ -3046,11 +3270,30 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
     }
 
     /// <summary>
-    /// Windows asks the shell to end (WPF's SessionEnding, from WM_QUERYENDSESSION). What it is goes into the state
+    /// Windows confirms the session or app is ending (WM_ENDSESSION with wParam != 0). What it is goes into the state
     /// first: at each restart and shutdown Windows ended the process half-way through the stop, and the watchdog,
     /// reading "not clean", started it again as after a crash (2026-10-13/14). Closed for another program, the
     /// watchdog starts it again (RelaunchPlanner).
     /// </summary>
+    void OnEndSession(uint endFlags, uint? queryFlags)
+    {
+        uint effective = EndSession.EffectiveFlags(endFlags, queryFlags);
+        bool down = Native.ShuttingDown();
+        var action = EndSession.DecideOnEnd(ending: true, endFlags, queryFlags, down);
+        if (action == EndSessionAction.Stay) return;
+        bool closeApp = action == EndSessionAction.CloseApp;
+        Try(() => _store?.Update(s =>
+        {
+            s.CleanExit = true;
+            s.EndedBy = closeApp ? ShellState.ClosedForAnotherProgram : ShellState.SessionEnded;
+        }));
+        Log.Info($"session ending: {EndSession.Describe(effective)}, Windows shutting down: {(down ? "yes" : "no")}: " +
+                 (closeApp ? "closing for another program (the watchdog starts it again)" : "the session ends"));
+        Log.Flush();
+        Stop(0, clean: true, keepOwner: closeApp);
+    }
+
+    /// <summary>Fallback if WPF's SessionEnding ever fires without EndSessionWatch intercepting WM_QUERYENDSESSION.</summary>
     void OnSessionEnding()
     {
         uint? flags = _endSession?.QueryFlags;
@@ -3088,6 +3331,7 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         // The taskbar first: nothing pushes it down any more (TrayHost replaced ManagedShell's monitor), and a step
         // that hangs later must not leave it hidden. Again after the tray, in case ManagedShell's teardown moved it.
         Try(() => _hider?.Restore());
+        _taskbandReask?.Stop();
         Try(() => _taskband?.Dispose()); // off the tray's window while it still exists
         if (_tray != null)
         {
@@ -3098,16 +3342,20 @@ public sealed class ShellApp : Application, Settings.ISettingsHost
         Try(() => _volumeDisplay?.Dispose()); // Windows' volume display given back
         Try(() => _overlays?.Dispose());
         Try(() => _schedule?.Dispose());
+        Try(() => _spaceTransition?.Dispose());
         Try(CloseShellWindows);
         Try(() => _corners?.Dispose());
         Try(() => _overview?.Dispose());
         Try(() => _search?.Dispose());
         Try(() => _grid?.Dispose());
         Try(() => Frostbar.Platform.Dwm.LensCapture.Current?.Dispose()); // the screen capture ends with the glass
+        Try(Frostbar.Platform.Dwm.SurfaceFactory.ReleasePrecreated);
         Try(() => _front?.Dispose());
         Try(() => _room?.Dispose());
         Try(() => _hotkeys?.Dispose());
         Try(() => _ticker?.Dispose());
+        _desktopSettle?.Stop();
+        Try(() => _desktopWatch?.Dispose());
         Try(() => _fullScreen?.Dispose());
         Try(WaitForSaves); // the last of them, from the parts just stopped too, before the process ends (and the watchdog reads them)
         Try(() => _store?.Update(s =>

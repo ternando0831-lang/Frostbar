@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Numerics;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
 using Frostbar.App.Common;
 using Frostbar.Core.Dock;
@@ -65,6 +66,7 @@ public sealed class DockScene : IDisposable
     CompositionColorBrush? _separatorBrush;
     Color _text = Colors.White;
     double _scale, _baseSize = 40, _maxSize = 80;
+    DockEdge _edge = DockEdge.Bottom;
     string? _labelText;
     Size _labelSize;
 
@@ -98,8 +100,8 @@ public sealed class DockScene : IDisposable
     /// <summary>Animations are on (the Dock's setting): the marks' and dots' small movements.</summary>
     public Func<bool> Animations { get; set; } = () => true;
 
-    /// <summary>How long a progress glides to a new value, a badge pops in and a running dot fades in (ms).</summary>
-    public const double MarkGlideMs = Motion.MarkGlide, BadgePopMs = Motion.BadgePop, DotInMs = Motion.DotIn;
+    /// <summary>How long a progress glides to a new value, a badge pops in and a running dot fades in/out (ms).</summary>
+    public const double MarkGlideMs = Motion.MarkGlide, BadgePopMs = Motion.BadgePop, DotInMs = Motion.DotIn, DotOutMs = 120;
 
     /// <summary>Marks' small movements begun (diagnostics: progress glides, badges popped, dots faded in).</summary>
     public (int Glides, int Pops, int DotsIn) MarkMoves => (_glides, _pops, _dotsIn);
@@ -108,6 +110,8 @@ public sealed class DockScene : IDisposable
     // What each item showed at the last frame, by key: a badge or a dot that comes pops or fades in, not one already
     // there (slots are by index; an item's place changes as others come and go).
     readonly Dictionary<string, (bool dot, bool badge)> _wasShown = new();
+    readonly HashSet<SpriteVisual> _fadingOutDots = new();
+    readonly Dictionary<string, long> _dotOutUntil = new();
     bool _placedOnce;
 
     readonly List<Marks?> _marks = new();
@@ -175,15 +179,16 @@ public sealed class DockScene : IDisposable
     }
 
     /// <summary>The theme's text colour (dots, separator, placeholder), the scale, and the icon sizes pictures are made for.</summary>
-    public void SetLook(Color text, double scale, double baseSize, double maxSize)
+    public void SetLook(Color text, double scale, double baseSize, double maxSize, DockEdge edge = DockEdge.Bottom)
     {
-        if (text == _text && scale == _scale && baseSize == _baseSize && maxSize == _maxSize && _dotBrush != null) return;
+        if (text == _text && scale == _scale && baseSize == _baseSize && maxSize == _maxSize && edge == _edge && _dotBrush != null) return;
         bool sizes = scale != _scale || baseSize != _baseSize || maxSize != _maxSize;
         _text = text;
         _scale = scale;
         _baseSize = baseSize;
         _maxSize = maxSize;
-        if (sizes) ReleaseIcons();
+        _edge = edge;
+        if (sizes) { ReleaseIcons(); ForgetLabels(); }
         MakeFixedPictures();
         SetItems(_items, _icon);
     }
@@ -232,11 +237,13 @@ public sealed class DockScene : IDisposable
         _placeholder = Leveled((dc, px) =>
             dc.DrawRoundedRectangle(null, new Pen(new SolidColorBrush(WithAlpha(_text, 0.3)), Math.Max(1, _scale)), Deflate(new Rect(0, 0, px, px), px * 0.08), px * 0.2, px * 0.2));
         _separatorBrush = _c.CreateColorBrush(Composition.Color((byte)(_text.A * 0.3), _text.R, _text.G, _text.B));
-        // A separator being dragged: its line as tall as in the row (the drag shows pictures at the magnified size),
-        // a little bolder so it still shows away from the plate.
+        // A separator being dragged: its line as long across the row as at rest (vertical at the bottom, horizontal on
+        // the sides), a little bolder so it still shows away from the plate.
         _separatorPicture = Leveled((dc, px) =>
         {
-            double w = Math.Max(2, Math.Round(1.5 * _scale)), h = Math.Round(px * _baseSize / Math.Max(_baseSize, _maxSize));
+            double thick = Math.Max(2, Math.Round(1.5 * _scale)), length = Math.Round(px * _baseSize / Math.Max(_baseSize, _maxSize));
+            bool horizontal = _edge != DockEdge.Bottom;
+            double w = horizontal ? length : thick, h = horizontal ? thick : length;
             dc.DrawRectangle(new SolidColorBrush(WithAlpha(_text, 0.6)), null, new Rect(Math.Round((px - w) / 2), Math.Round((px - h) / 2), w, h));
         });
         _labelText = null;
@@ -278,6 +285,8 @@ public sealed class DockScene : IDisposable
         _badgePictures.Clear();
         _grid = _placeholder = _separatorPicture = null;
         _dotBrush = null;
+        _label.Brush = null;
+        _labelBrush = null;
         _labels.Clear(); // their surfaces went with the old device
         _labelText = null;
         MakeFixedPictures();
@@ -305,18 +314,26 @@ public sealed class DockScene : IDisposable
         while (_slots.Count > items.Count)
         {
             var (picture, dot) = _slots[^1];
+            _fadingOutDots.Remove(dot);
             _root.Children.Remove(picture);
             _root.Children.Remove(dot);
             picture.Dispose();
             dot.Dispose();
-            if (_marks[^1] is { } m) { _root.Children.Remove(m.Badge); _root.Children.Remove(m.Bar); m.Badge.Dispose(); m.Bar.Dispose(); }
+            if (_marks[^1] is { } m)
+            {
+                if (m.Pulsing) m.Fill.StopAnimation("Opacity");
+                _root.Children.Remove(m.Badge);
+                _root.Children.Remove(m.Bar);
+                m.Badge.Dispose();
+                m.Bar.Dispose();
+            }
             _slots.RemoveAt(_slots.Count - 1);
             _shows.RemoveAt(_shows.Count - 1);
             _shown.RemoveAt(_shown.Count - 1);
             _marks.RemoveAt(_marks.Count - 1);
         }
         foreach (var key in _leaving.Keys.Where(k => items.Any(x => x.Key == k)).ToList()) Let(key); // back before its room closed
-        foreach (var key in _wasShown.Keys.Where(k => !items.Any(x => x.Key == k)).ToList()) _wasShown.Remove(key); // gone: comes anew
+        foreach (var key in _wasShown.Keys.Where(k => !items.Any(x => x.Key == k)).ToList()) { _wasShown.Remove(key); _dotOutUntil.Remove(key); } // gone: comes anew
         var used = new HashSet<ImageSource>(ReferenceEqualityComparer.Instance);
         var made = System.Diagnostics.Stopwatch.StartNew();
         int before = _icons.Count;
@@ -459,20 +476,24 @@ public sealed class DockScene : IDisposable
         // In the plate between the icon and the screen's edge: 2.5 DIP in from the plate's edge, nearer with a narrow
         // padding (it covered the icon).
         double below = Math.Min(2.5, (iconNear - plateNear) / 2), dotIn = plateNear + below;
+        float minShade = 0;
         for (int i = 0; i < n; i++)
         {
             var (picture, dot) = _slots[i];
             int si = SlotOf(i);
-            if (si < 0 || si >= layout.Slots.Count) { picture.IsVisible = false; dot.IsVisible = false; HideMarks(i); HideMinimized(i); continue; }
+            if (si < 0 || si >= layout.Slots.Count) { picture.IsVisible = false; ResetDot(dot); HideMarks(i); HideMinimized(i); continue; }
             picture.IsVisible = true;
             var s = layout.Slots[si];
             if (_items[i].Kind == DockItemKind.MinimizedWindow)
             {
                 // No dot (its app's icon has it) and no marks: the window's own picture, fitted into the slot.
                 picture.IsVisible = false;
-                dot.IsVisible = false;
+                ResetDot(dot);
                 HideMarks(i);
-                PlaceMinimized(i, frame.Box(s.Left, iconNear, s.Size, s.Size), pressed: shaded == i);
+                var slotBox = frame.Box(s.Left, iconNear, s.Size, s.Size);
+                if (give?.Invoke(i) is double gk && gk != 1) slotBox = slotBox.Scaled(gk);
+                float shownShade = PlaceMinimized(i, slotBox, pressed: shaded == i, shadeAlpha: shaded == i ? shadeAlpha : 0);
+                if (shaded == i) minShade = shownShade;
                 continue;
             }
             if (s.Kind == SlotKind.Separator)
@@ -480,7 +501,7 @@ public sealed class DockScene : IDisposable
                 // As long across the row as the icons at rest, whatever the plate's padding (it was the plate less 10 DIP
                 // at each end: longer than the icons at a wide padding, shorter at a narrow one).
                 Place(picture, frame.Box(DockGeometry.Place(s.Center, _scale), iconNear, 1 / _scale, _baseSize));
-                dot.IsVisible = false;
+                ResetDot(dot);
                 HideMarks(i);
                 continue;
             }
@@ -497,19 +518,44 @@ public sealed class DockScene : IDisposable
                 if (!ReferenceEquals(_shown[i], brush)) picture.Brush = _shown[i] = brush;
             }
             // A progress stands where the dot is, in its place (it says the app runs as well).
-            _visited.Add(_items[i].Key);
+            string key = _items[i].Key;
+            _visited.Add(key);
             bool showDot = dots && _items[i].Running && mark is not { State: not ProgressState.None };
-            dot.IsVisible = showDot;
             if (showDot)
             {
                 // Come (an app started, a progress over): it fades in (it was there at once: 2026-10-19, "B7").
-                string key = _items[i].Key;
-                if (!(_wasShown.TryGetValue(key, out var was) && was.dot) && _placedOnce && Animations()) FadeIn(dot);
+                _dotOutUntil.Remove(key);
+                if (!(_wasShown.TryGetValue(key, out var was) && was.dot) && _placedOnce && Animations())
+                {
+                    _fadingOutDots.Remove(dot);
+                    FadeIn(dot);
+                }
+                else if (_fadingOutDots.Remove(dot))
+                {
+                    dot.StopAnimation("Opacity");
+                    dot.Opacity = 1f;
+                }
                 _dotsNow.Add(key);
-                float d = Whole(2 * DotRadius) + 2;
-                var (cx, cy) = frame.Point(s.Middle, dotIn); // the unrounded middle: it moves only one way as the row does
-                dot.Offset = new Vector3(Px(cx) - (float)Math.Round(d / 2), Px(cy) - (float)Math.Round(d / 2), 0);
-                dot.Size = new Vector2(d, d);
+                PlaceDot(dot, frame, s.Middle, dotIn);
+                dot.IsVisible = true;
+            }
+            else if (_wasShown.TryGetValue(key, out var was) && was.dot && _placedOnce && Animations())
+            {
+                FadeOut(dot);
+                _fadingOutDots.Add(dot);
+                _dotOutUntil[key] = Environment.TickCount64 + (long)DotOutMs;
+                PlaceDot(dot, frame, s.Middle, dotIn);
+                dot.IsVisible = true;
+            }
+            else if (_dotOutUntil.TryGetValue(key, out long until) && Environment.TickCount64 < until && _fadingOutDots.Contains(dot))
+            {
+                PlaceDot(dot, frame, s.Middle, dotIn);
+                dot.IsVisible = true;
+            }
+            else
+            {
+                _dotOutUntil.Remove(key);
+                ResetDot(dot);
             }
         }
         int shadedSlot = shaded >= 0 && shaded < n ? SlotOf(shaded) : -1;
@@ -526,7 +572,7 @@ public sealed class DockScene : IDisposable
             _shade.IsVisible = shadeAlpha > 0.004;
             ShadeShown = _shade.IsVisible ? (float)shadeAlpha : 0;
         }
-        else { _shade.IsVisible = false; ShadeShown = 0; }
+        else { _shade.IsVisible = false; ShadeShown = minShade; }
 
         // The name stays while its icon is pressed (macOS): hiding it then made it blink at every click (2026-10-14).
         // While something is dragged in there is no hovered item, so no name.
@@ -566,6 +612,21 @@ public sealed class DockScene : IDisposable
     /// <summary>The pixel sizes the small icons on minimized windows' pictures are uploaded at: at rest, magnified, half way.</summary>
     int[] BadgeSizes() => new[] { Whole(_baseSize * BadgeShare), Whole((_baseSize + _maxSize) / 2 * BadgeShare), Whole(_maxSize * BadgeShare) }.Distinct().Order().ToArray();
 
+    readonly HashSet<long> _pouring = new();
+
+    /// <summary>
+    /// A minimized window being poured out of its picture (the genie, 2026-11-28): its picture leaves the slot as the
+    /// genie's picture of it comes out (the slot closes once the window is back), or shows again.
+    /// </summary>
+    public void Pouring(long hwnd, bool on)
+    {
+        if (on) _pouring.Add(hwnd);
+        else _pouring.Remove(hwnd);
+    }
+
+    /// <summary>A minimized window's picture shows in its slot now (the genie hands over to it).</summary>
+    public bool PictureShows(long hwnd) => _minimized.TryGetValue(hwnd, out var m) && m.Visible && !_pouring.Contains(hwnd);
+
     /// <summary>A minimized window's picture: its thumbnail registered in the backdrop window, its small icon and shade above.</summary>
     void EnsureMinimized(long hwnd, BitmapSource? icon)
     {
@@ -590,12 +651,17 @@ public sealed class DockScene : IDisposable
             {
                 int generation = _surfaces.Generation;
                 var sizes = BadgeSizes();
-                _badgePictures[icon] = p = new Picture(sizes, sizes.Select(px => _surfaces.Brush(SurfaceFactory.Scaled(icon, px, px))).ToArray(), generation);
+                _badgePictures[icon] = p = new Picture(sizes, sizes.Select(px => _surfaces.Brush(BadgeWithShadow(icon, px))).ToArray(), generation);
             }
             m.BadgeImage = icon;
             m.BadgePicture = p;
             m.Badge.Brush = null; // set for its size in Update
         }
+        PruneBadgePictures();
+    }
+
+    void PruneBadgePictures()
+    {
         // Small icons no window shows any more give their surfaces back.
         foreach (var gone in _badgePictures.Keys.Where(k => !_minimized.Values.Any(x => ReferenceEquals(x.BadgeImage, k))).ToList())
         {
@@ -604,14 +670,40 @@ public sealed class DockScene : IDisposable
         }
     }
 
+    /// <summary>The small app icon on a minimized window's picture, with a subtle drop shadow so it stays legible over white windows.</summary>
+    static BitmapSource BadgeWithShadow(BitmapSource icon, int px)
+    {
+        int size = Math.Max(1, px);
+        double pad = Math.Max(2, Math.Round(size * 0.1));
+        double inner = Math.Max(1, size - 2 * pad);
+        var dv = new DrawingVisual
+        {
+            Effect = new DropShadowEffect
+            {
+                Color = Colors.Black,
+                Direction = 270,
+                ShadowDepth = Math.Max(1, size * 0.04),
+                BlurRadius = Math.Max(2, size * 0.14),
+                Opacity = 0.35,
+                RenderingBias = RenderingBias.Quality,
+            },
+        };
+        RenderOptions.SetBitmapScalingMode(dv, BitmapScalingMode.HighQuality);
+        using (var dc = dv.RenderOpen()) dc.DrawImage(icon, new Rect(pad, pad * 0.75, inner, inner));
+        var rtb = new RenderTargetBitmap(size, size, 96, 96, PixelFormats.Pbgra32);
+        rtb.Render(dv);
+        rtb.Freeze();
+        return rtb;
+    }
+
     /// <summary>
     /// Places item <paramref name="i"/>'s picture in its slot (<paramref name="slot"/>, DIPs in the window): the
     /// thumbnail fitted in with a small margin, kept to the window's proportions (only when it moved: each update is a
     /// call to DWM); the small icon standing out of its bottom right corner; the shade over it while it is pressed.
     /// </summary>
-    void PlaceMinimized(int i, Frostbar.Core.AppGrid.Box slot, bool pressed)
+    float PlaceMinimized(int i, Frostbar.Core.AppGrid.Box slot, bool pressed, double shadeAlpha)
     {
-        if (_items[i].Windows.Count == 0 || !_minimized.TryGetValue(_items[i].Windows[0].Hwnd, out var m)) return;
+        if (_items[i].Windows.Count == 0 || !_minimized.TryGetValue(_items[i].Windows[0].Hwnd, out var m)) return 0;
         double inset = slot.Width * PictureInset, w = slot.Width - 2 * inset, h = slot.Height - 2 * inset;
         double fw = w, fh = h;
         if (m.Source is { Width: > 0, Height: > 0 } src)
@@ -621,8 +713,10 @@ public sealed class DockScene : IDisposable
             fh = src.Height * k;
         }
         double fx = slot.X + (slot.Width - fw) / 2, fy = slot.Y + (slot.Height - fh) / 2;
-        var rect = new Frostbar.Platform.Interop.RECT((int)Px(fx), (int)Px(fy), (int)Px(fx + fw), (int)Px(fy + fh));
-        bool show = rect.Width >= 2 && rect.Height >= 2;
+        int l = (int)Px(fx), t = (int)Px(fy);
+        int r = Math.Max(l, (int)Px(fx + fw)), btm = Math.Max(t, (int)Px(fy + fh));
+        var rect = new Frostbar.Platform.Interop.RECT(l, t, r, btm);
+        bool show = rect.Width >= 2 && rect.Height >= 2 && !_pouring.Contains(_items[i].Windows[0].Hwnd);
         if (m.Thumb != null && (show != m.Visible || show && !SameRect(rect, m.Shown)))
         {
             if (show) m.Thumb.Show(rect);
@@ -638,12 +732,15 @@ public sealed class DockScene : IDisposable
             if (!ReferenceEquals(m.Badge.Brush, brush)) m.Badge.Brush = brush;
         }
         m.Badge.IsVisible = show && m.Badge.Brush != null;
-        m.Shade.IsVisible = pressed && show;
+        float sa = (float)Math.Clamp(shadeAlpha, 0, 1);
+        m.Shade.IsVisible = pressed && show && sa > 0.004f;
         if (m.Shade.IsVisible)
         {
             m.Shade.Offset = new Vector3(rect.Left, rect.Top, 0);
             m.Shade.Size = new Vector2(rect.Width, rect.Height);
+            m.Shade.Opacity = sa;
         }
+        return m.Shade.IsVisible ? sa : 0;
     }
 
     static bool SameRect(Frostbar.Platform.Interop.RECT a, Frostbar.Platform.Interop.RECT b) =>
@@ -668,8 +765,10 @@ public sealed class DockScene : IDisposable
             top.Children.Remove(m.Badge);
             top.Children.Remove(m.Shade);
         }
+        m.Badge.Brush = null;
         m.Badge.Dispose();
         m.Shade.Dispose();
+        PruneBadgePictures();
     }
 
     /// <summary>
@@ -684,6 +783,12 @@ public sealed class DockScene : IDisposable
     void HideMarks(int i)
     {
         if (i >= _marks.Count || _marks[i] is not { } m) return;
+        if (m.Pulsing)
+        {
+            m.Fill.StopAnimation("Opacity");
+            m.Fill.Opacity = 1;
+            m.Pulsing = false;
+        }
         m.Badge.IsVisible = false;
         m.Bar.IsVisible = false;
     }
@@ -782,6 +887,34 @@ public sealed class DockScene : IDisposable
         _dotsIn++;
     }
 
+    /// <summary>A running dot gone (an app quit, or a progress took its place): it fades out softly.</summary>
+    void FadeOut(SpriteVisual dot)
+    {
+        var fade = _c.CreateScalarKeyFrameAnimation();
+        fade.InsertKeyFrame(0f, 1f);
+        fade.InsertKeyFrame(1f, 0f, _c.CreateCubicBezierEasingFunction(new Vector2(0.215f, 0.61f), new Vector2(0.355f, 1f)));
+        fade.Duration = TimeSpan.FromMilliseconds(DotOutMs);
+        dot.StartAnimation("Opacity", fade);
+    }
+
+    void PlaceDot(SpriteVisual dot, DockFrame frame, double middle, double dotIn)
+    {
+        float d = Whole(2 * DotRadius) + 2;
+        var (cx, cy) = frame.Point(middle, dotIn); // the unrounded middle: it moves only one way as the row does
+        dot.Offset = new Vector3(Px(cx) - (float)Math.Round(d / 2), Px(cy) - (float)Math.Round(d / 2), 0);
+        dot.Size = new Vector2(d, d);
+    }
+
+    void ResetDot(SpriteVisual dot)
+    {
+        if (_fadingOutDots.Remove(dot))
+        {
+            dot.StopAnimation("Opacity");
+            dot.Opacity = 1f;
+        }
+        dot.IsVisible = false;
+    }
+
     /// <summary>
     /// A slot's marks: the progress as a thin rounded bar where the running dot is, between the icon and the screen's
     /// edge and as thick as the dot (the user, 2026-10-15: "the same height as the one below"; it stood over the icon's
@@ -868,7 +1001,16 @@ public sealed class DockScene : IDisposable
             }
             m.Bar.IsVisible = true;
         }
-        else m.Bar.IsVisible = false;
+        else
+        {
+            if (m.Pulsing)
+            {
+                m.Fill.StopAnimation("Opacity");
+                m.Fill.Opacity = 1;
+                m.Pulsing = false;
+            }
+            m.Bar.IsVisible = false;
+        }
 
         // As tall as whole pixels (it was whole DIPs: 1.25 px steps at 125%, each pulling it back as its icon grew the
         // other way: a shake as the Dock magnified, 2026-10-23), at the corner of the icon's unrounded box.
@@ -1066,6 +1208,9 @@ public sealed class DockScene : IDisposable
     public void Dispose()
     {
         _surfaces.DeviceReplaced -= Reload;
+        foreach (var m in _marks) if (m != null && m.Pulsing) m.Fill.StopAnimation("Opacity");
+        _fadingOutDots.Clear();
+        _dotOutUntil.Clear();
         foreach (var h in _minimized.Keys.ToList()) ForgetMinimized(h);
         ReleaseIcons();
         foreach (var b in _overlays.Values) SurfaceFactory.Release(b);

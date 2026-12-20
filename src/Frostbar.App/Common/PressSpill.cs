@@ -17,9 +17,25 @@ namespace Frostbar.App.Common;
 /// </summary>
 public static class PressSpill
 {
-    public static readonly DependencyProperty GlassProperty = DependencyProperty.RegisterAttached("Glass", typeof(bool), typeof(PressSpill), new PropertyMetadata(false));
+    public static readonly DependencyProperty GlassProperty = DependencyProperty.RegisterAttached("Glass", typeof(bool), typeof(PressSpill), new PropertyMetadata(false, OnGlassChanged));
     public static void SetGlass(DependencyObject o, bool on) => o.SetValue(GlassProperty, on);
     public static bool GetGlass(DependencyObject o) => (bool)o.GetValue(GlassProperty);
+
+    static readonly List<WeakReference<FrameworkElement>> Registry = new();
+    static int _trimAt = 64;
+
+    static void OnGlassChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is not FrameworkElement fe || !(bool)e.NewValue) return;
+        foreach (var w in Registry)
+            if (w.TryGetTarget(out var existing) && ReferenceEquals(existing, fe)) return;
+        if (Registry.Count >= _trimAt)
+        {
+            Registry.RemoveAll(w => !w.TryGetTarget(out var el) || !GetGlass(el));
+            _trimAt = Math.Max(64, Registry.Count * 2);
+        }
+        Registry.Add(new WeakReference<FrameworkElement>(fe));
+    }
 
     /// <summary>The lights showing now (diagnostics).</summary>
     public static int Showing { get; private set; }
@@ -48,14 +64,16 @@ public static class PressSpill
         return lit;
     }
 
-    static IEnumerable<FrameworkElement> Marked(DependencyObject root)
+    static IEnumerable<FrameworkElement> Marked(Window w)
     {
-        int n = VisualTreeHelper.GetChildrenCount(root);
-        for (int i = 0; i < n; i++)
+        for (int i = Registry.Count - 1; i >= 0; i--)
         {
-            var child = VisualTreeHelper.GetChild(root, i);
-            if (child is FrameworkElement e && GetGlass(e)) yield return e;
-            foreach (var inner in Marked(child)) yield return inner;
+            if (!Registry[i].TryGetTarget(out var e) || !GetGlass(e))
+            {
+                Registry.RemoveAt(i);
+                continue;
+            }
+            if (e.IsDescendantOf(w)) yield return e;
         }
     }
 

@@ -1,3 +1,4 @@
+using Frostbar.Core.Shell;
 using Frostbar.Core.Wm;
 
 namespace Frostbar.Core.Tests;
@@ -9,6 +10,14 @@ public sealed class WindowPresenceTests
     [Fact]
     public void A_window_not_cloaked_is_here() =>
         Assert.Equal(Presence.Here, WindowPresence.Of(0, true, Home));
+
+    [Fact]
+    public void An_uncloaked_window_on_another_desktop_is_elsewhere()
+    {
+        Assert.Equal(Presence.Elsewhere, WindowPresence.Of(0, false, Other));
+        Assert.Equal(Presence.Here, WindowPresence.Of(0, null, Other));
+        Assert.Equal(Presence.Here, WindowPresence.Of(0, false, Guid.Empty));
+    }
 
     /// <summary>Another desktop's window: cloaked by the shell, not on the current desktop, on a desktop of its own.</summary>
     [Fact]
@@ -32,4 +41,29 @@ public sealed class WindowPresenceTests
     [Fact]
     public void A_cloaked_window_the_desktop_manager_could_not_place_is_not_counted() =>
         Assert.Equal(Presence.Hidden, WindowPresence.Of(WindowPresence.CloakedShell, null, Other));
+
+    [Fact]
+    public void Focus_is_only_restored_to_a_live_visible_non_minimized_window_on_this_desktop()
+    {
+        Assert.True(WindowPresence.CanRestoreFocus(exists: true, visible: true, iconic: false, Presence.Here));
+        Assert.False(WindowPresence.CanRestoreFocus(exists: true, visible: true, iconic: false, Presence.Elsewhere));
+        Assert.False(WindowPresence.CanRestoreFocus(exists: true, visible: true, iconic: false, Presence.Hidden));
+        Assert.False(WindowPresence.CanRestoreFocus(exists: true, visible: true, iconic: true, Presence.Here));
+        Assert.False(WindowPresence.CanRestoreFocus(exists: true, visible: false, iconic: false, Presence.Here));
+        Assert.False(WindowPresence.CanRestoreFocus(exists: false, visible: true, iconic: false, Presence.Here));
+    }
+
+    [Theory]
+    [InlineData("Progman", true)]
+    [InlineData("WorkerW", true)]
+    [InlineData("Shell_TrayWnd", true)]
+    [InlineData("Shell_SecondaryTrayWnd", true)]
+    [InlineData("ForegroundStaging", true)]
+    [InlineData("MultitaskingViewFrame", true)]
+    [InlineData("XamlExplorerHostIslandWindow", true)]
+    [InlineData("Chrome_WidgetWin_1", false)]
+    [InlineData("ApplicationFrameWindow", false)]
+    [InlineData("UnityWndClass", false)]
+    public void Task_view_and_shell_surfaces_are_ignored_for_fullscreen_detection(string className, bool ignored) =>
+        Assert.Equal(ignored, FullScreenRules.IsIgnoredShellClass(className));
 }

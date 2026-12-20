@@ -99,6 +99,10 @@ public static class DesktopsInternal
     public static List<(Guid Id, string Name)>? Desktops(int ms = 400) =>
         !Available ? null : Run((m, _) => List(m).Select(d => (d.Id, d.Name)).ToList(), ms);
 
+    /// <summary>The current desktop's id directly from Explorer (without registry lag); null when not answered.</summary>
+    public static Guid? Current(int ms = 400) =>
+        !Available ? null : Run<Guid?>((m, _) => m.GetCurrentDesktop(out var d) >= 0 && d != null && d.GetId(out var id) >= 0 && id != Guid.Empty ? id : null, ms);
+
     /// <summary>Adds a desktop at the end without going there; its id, or null.</summary>
     public static Guid? Create(int ms = 1500) =>
         !Available ? null : Run<Guid?>((m, _) => m.CreateDesktop(out var d) >= 0 && d != null && d.GetId(out var id) >= 0 ? id : null, ms);

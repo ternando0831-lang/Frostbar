@@ -19,8 +19,9 @@ public sealed record WifiNetwork(string Ssid, int Bars, bool Secured, bool Conne
 public sealed class WifiService : IDisposable
 {
     readonly Dispatcher _ui;
+    readonly object _gate = new();
     WiFiAdapter? _adapter;
-    bool _disposed;
+    volatile bool _disposed;
 
     public bool Available => _adapter != null;
     /// <summary>Why there is no list (no adapter, access denied), or null.</summary>
@@ -44,30 +45,49 @@ public sealed class WifiService : IDisposable
         try
         {
             var access = await WiFiAdapter.RequestAccessAsync();
+            if (_disposed) return;
             if (access != WiFiAccessStatus.Allowed) { Problem = access.ToString(); Post(); return; }
             var adapters = await WiFiAdapter.FindAllAdaptersAsync();
-            if (adapters.Count == 0) { Problem = "no adapter"; Post(); return; }
             if (_disposed) return;
-            _adapter = adapters[0];
-            _adapter.AvailableNetworksChanged += OnNetworksChanged;
-            NetworkInformation.NetworkStatusChanged += OnStatusChanged;
+            if (adapters.Count == 0) { Problem = "no adapter"; Post(); return; }
+            var adapter = adapters[0];
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _adapter = adapter;
+                _adapter.AvailableNetworksChanged += OnNetworksChanged;
+                NetworkInformation.NetworkStatusChanged += OnStatusChanged;
+            }
             await ReadAsync();
         }
-        catch (Exception ex) { Problem = ex.Message; Log.Info("wifi: " + ex.Message); Post(); }
+        catch (Exception ex)
+        {
+            if (_disposed) return;
+            Problem = ex.Message; Log.Info("wifi: " + ex.Message); Post();
+        }
     }
 
-    void OnNetworksChanged(WiFiAdapter sender, object args) => _ = ReadAsync();
-    void OnStatusChanged(object? sender) => _ = ReadAsync();
+    void OnNetworksChanged(WiFiAdapter sender, object args) { if (!_disposed) _ = ReadAsync(); }
+    void OnStatusChanged(object? sender) { if (!_disposed) _ = ReadAsync(); }
 
     /// <summary>Asks the adapter to look again (a couple of seconds); the list updates when it is done.</summary>
     public async Task ScanAsync()
     {
-        if (_adapter == null || Scanning) return;
-        _ui.Invoke(() => { Scanning = true; Changed?.Invoke(); });
-        try { await _adapter.ScanAsync(); }
-        catch (Exception ex) { Log.Debug("wifi: scan: " + ex.Message); }
-        await ReadAsync();
-        _ = _ui.BeginInvoke(() => { Scanning = false; Changed?.Invoke(); });
+        var adapter = _adapter;
+        if (_disposed || adapter == null || Scanning) return;
+        if (_ui.CheckAccess()) { if (_disposed) return; Scanning = true; Changed?.Invoke(); }
+        else _ = _ui.BeginInvoke(() => { if (_disposed) return; Scanning = true; Changed?.Invoke(); });
+        try
+        {
+            try { await adapter.ScanAsync(); }
+            catch (Exception ex) { Log.Debug("wifi: scan: " + ex.Message); }
+            if (_disposed) return;
+            await ReadAsync();
+        }
+        finally
+        {
+            if (!_disposed) _ = _ui.BeginInvoke(() => { if (_disposed) return; Scanning = false; Changed?.Invoke(); });
+        }
     }
 
     async Task ReadAsync()
@@ -78,30 +98,42 @@ public sealed class WifiService : IDisposable
         try
         {
             var profile = await adapter.NetworkAdapter.GetConnectedProfileAsync();
+            if (_disposed) return;
             if (profile?.IsWlanConnectionProfile == true) connected = profile.WlanConnectionProfileDetails.GetConnectedSsid() ?? "";
         }
         catch (Exception) { }
-        var list = adapter.NetworkReport.AvailableNetworks
-            .Where(n => !string.IsNullOrEmpty(n.Ssid))
-            .GroupBy(n => n.Ssid)
-            .Select(g =>
-            {
-                var best = g.OrderByDescending(n => n.SignalBars).First();
-                var auth = best.SecuritySettings.NetworkAuthenticationType;
-                bool secured = auth is not (Windows.Networking.Connectivity.NetworkAuthenticationType.Open80211 or Windows.Networking.Connectivity.NetworkAuthenticationType.None);
-                return new WifiNetwork(g.Key, best.SignalBars, secured, g.Key == connected);
-            })
-            .OrderByDescending(n => n.Connected).ThenByDescending(n => n.Bars).ThenBy(n => n.Ssid, StringComparer.CurrentCultureIgnoreCase)
-            .ToList();
+        if (_disposed) return;
+        List<WifiNetwork> list;
+        try
+        {
+            list = adapter.NetworkReport.AvailableNetworks
+                .Where(n => !string.IsNullOrEmpty(n.Ssid))
+                .GroupBy(n => n.Ssid)
+                .Select(g =>
+                {
+                    var best = g.OrderByDescending(n => n.SignalBars).First();
+                    var auth = best.SecuritySettings.NetworkAuthenticationType;
+                    bool secured = auth is not (Windows.Networking.Connectivity.NetworkAuthenticationType.Open80211 or Windows.Networking.Connectivity.NetworkAuthenticationType.None);
+                    return new WifiNetwork(g.Key, best.SignalBars, secured, g.Key == connected);
+                })
+                .OrderByDescending(n => n.Connected).ThenByDescending(n => n.Bars).ThenBy(n => n.Ssid, StringComparer.CurrentCultureIgnoreCase)
+                .ToList();
+        }
+        catch (Exception ex) { Log.Debug("wifi: read: " + ex.Message); return; }
+        if (_disposed) return;
         _ = _ui.BeginInvoke(() =>
         {
+            if (_disposed) return;
             Networks = list;
             ConnectedSsid = connected;
             Changed?.Invoke();
         });
     }
 
-    void Post() => _ui.BeginInvoke(() => Changed?.Invoke());
+    void Post()
+    {
+        if (!_disposed) _ui.BeginInvoke(() => { if (!_disposed) Changed?.Invoke(); });
+    }
 
     /// <summary>
     /// Joins a network by name: with <paramref name="password"/>, or with Windows' saved profile when it is null.
@@ -109,16 +141,17 @@ public sealed class WifiService : IDisposable
     /// </summary>
     public async Task<WiFiConnectionStatus> ConnectAsync(string ssid, string? password)
     {
-        if (_adapter == null) return WiFiConnectionStatus.NetworkNotAvailable;
-        var network = _adapter.NetworkReport.AvailableNetworks.Where(n => n.Ssid == ssid).OrderByDescending(n => n.SignalBars).FirstOrDefault();
+        var adapter = _adapter;
+        if (_disposed || adapter == null) return WiFiConnectionStatus.NetworkNotAvailable;
+        var network = adapter.NetworkReport.AvailableNetworks.Where(n => n.Ssid == ssid).OrderByDescending(n => n.SignalBars).FirstOrDefault();
         if (network == null) return WiFiConnectionStatus.NetworkNotAvailable;
         try
         {
             var result = password == null
-                ? await _adapter.ConnectAsync(network, WiFiReconnectionKind.Automatic)
-                : await _adapter.ConnectAsync(network, WiFiReconnectionKind.Automatic, new PasswordCredential { Password = password });
+                ? await adapter.ConnectAsync(network, WiFiReconnectionKind.Automatic)
+                : await adapter.ConnectAsync(network, WiFiReconnectionKind.Automatic, new PasswordCredential { Password = password });
             Log.Info($"wifi: joining a network: {result.ConnectionStatus}");
-            _ = ReadAsync();
+            if (!_disposed) _ = ReadAsync();
             return result.ConnectionStatus;
         }
         catch (Exception ex) { Log.Warn("wifi: joining failed", ex); return WiFiConnectionStatus.UnspecifiedFailure; }
@@ -126,8 +159,15 @@ public sealed class WifiService : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        if (_adapter != null) _adapter.AvailableNetworksChanged -= OnNetworksChanged;
-        NetworkInformation.NetworkStatusChanged -= OnStatusChanged;
+        WiFiAdapter? adapter;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            adapter = _adapter;
+            _adapter = null;
+        }
+        if (adapter != null) try { adapter.AvailableNetworksChanged -= OnNetworksChanged; } catch (Exception) { }
+        try { NetworkInformation.NetworkStatusChanged -= OnStatusChanged; } catch (Exception) { }
     }
 }

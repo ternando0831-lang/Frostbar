@@ -35,19 +35,21 @@ public sealed class WindowBackdrop : IDisposable
     readonly CompositionWindow _backdrop;
     readonly Plate _plate;
     Thickness _inset;
-    bool _syncing, _checkQueued;
+    bool _syncing, _checkQueued, _forceCheck, _syncedVisible, _disposed;
     Material _material;
-    // Liquid Glass's lens (ADR-016): the plate's place on the screen for it, and the pair left out of screen capture.
+    // Liquid Glass's lens (ADR-016): the plate's place on the screen for it, and the pair left out of capture
+    // (DDA-only via WCA_EXCLUDED_FROM_DDA so screenshots still see the glass, or full WDA_EXCLUDEFROMCAPTURE on WGC fallback / Space transitions).
     LensTarget? _lens;
-    bool _excluded;
+    bool _wdaExcluded, _ddaExcluded;
     RECT? _rect;
     (float l, float t, float w, float h) _platePx;
 
     /// <param name="content">A layered window (AllowsTransparency = true), not yet shown.</param>
-    public WindowBackdrop(Window content, Material material)
+    public WindowBackdrop(Window content, Material material, bool adapts = false)
     {
         if (!content.AllowsTransparency) throw new ArgumentException("the content window must be layered (AllowsTransparency)");
         _content = content;
+        _adapts = adapts;
         _backdrop = new CompositionWindow(LayoutRect() ?? new RECT(0, 0, 1, 1), clickThrough: true);
         _plate = new Plate(material);
         _material = material;
@@ -68,14 +70,15 @@ public sealed class WindowBackdrop : IDisposable
         {
             var h = new WindowInteropHelper(content).Handle;
             HwndSource.FromHwnd(h).AddHook(Hook);
-            if (_excluded) Native.SetWindowDisplayAffinity(h, Native.WDA_EXCLUDEFROMCAPTURE);
+            SyncExclusionToHandle(h);
         };
-        content.DpiChanged += (_, _) => QueueCheck();
+        content.DpiChanged += (_, _) => QueueCheck(force: true);
         content.AddHandler(UIElement.MouseMoveEvent, new System.Windows.Input.MouseEventHandler((_, e) => PointAt(e.GetPosition(content))), handledEventsToo: true);
         content.MouseLeave += (_, _) => LightOff();
         content.IsVisibleChanged += (_, _) =>
         {
-            if (!content.IsVisible) { _droplets = 0; LightOff(); _shadow?.Hide(); _backdrop.Hide(); _above?.Hide(); RefreshLens(); return; }
+            if (_disposed) return;
+            if (!content.IsVisible) { _syncedVisible = false; _droplets = 0; LightOff(); _shadow?.Hide(); _backdrop.Hide(); _above?.Hide(); RefreshLens(); return; }
             Sync(LayoutRect());
             _shadow?.Show();
             _backdrop.Show();
@@ -85,6 +88,7 @@ public sealed class WindowBackdrop : IDisposable
         SetLens(material);
         SetShadow(material);
         Live.Add(new WeakReference<WindowBackdrop>(this));
+        if (_globalExclude > 0) Exclude(true, ddaOnly: false);
     }
 
     // ---- a press's light spilling onto the glass round it (Core's GlassSpill, the user's "A 沈む＋隣へ光る", 2026-10-23) ----
@@ -136,7 +140,7 @@ public sealed class WindowBackdrop : IDisposable
     /// </summary>
     public void SpillHere(double xPx, double yPx, float strength)
     {
-        if (!Glassy || _rect is not { } r || !_content.IsVisible) return;
+        if (_disposed || !Glassy || _rect is not { } r || !_content.IsVisible) return;
         var (pl, pt, pw, ph) = _platePx;
         if (pw < 1 || ph < 1) return;
         float glow = (float)(Frostbar.Core.Shell.GlassSpill.GlowRadius * VisualTreeHelper.GetDpi(_content).DpiScaleX);
@@ -170,7 +174,7 @@ public sealed class WindowBackdrop : IDisposable
 
     int SpillFrom(double x, double y, bool pressedLit)
     {
-        if (!TakesSpill || !Glassy || _rect is not { } r || !_content.IsVisible || !_content.IsHitTestVisible) return 0;
+        if (_disposed || !TakesSpill || !Glassy || _rect is not { } r || !_content.IsVisible || !_content.IsHitTestVisible) return 0;
         double s = VisualTreeHelper.GetDpi(_content).DpiScaleX;
         double reach = Frostbar.Core.Shell.GlassSpill.Reach * s;
         float glow = (float)(Frostbar.Core.Shell.GlassSpill.GlowRadius * s);
@@ -211,7 +215,7 @@ public sealed class WindowBackdrop : IDisposable
         {
             _shadow = new ShadowLayer();
             _shadow.SetPlateDepth(_plateDepth);
-            if (_excluded) Native.SetWindowDisplayAffinity(_shadow.Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+            SyncExclusionToHandle(_shadow.Handle);
             if (_content.IsVisible) _shadow.Show();
         }
         if (_rect is { } r) _shadow.Place(r, _platePx, _plate.Radius, m.Shadow, VisualTreeHelper.GetDpi(_content).DpiScaleX, _backdrop.Handle);
@@ -257,6 +261,7 @@ public sealed class WindowBackdrop : IDisposable
     /// </summary>
     public void SetPieces(IReadOnlyList<GlassPiece>? pieces, Material? material = null)
     {
+        if (_disposed) return;
         var c = Composition.Compositor;
         var m = material ?? _pieceMaterial ?? _material;
         bool newMaterial = m != _pieceMaterial;
@@ -306,6 +311,7 @@ public sealed class WindowBackdrop : IDisposable
             if (best == null)
             {
                 best = new PieceSlot(c.CreateContainerVisual(), new Plate(m), m);
+                best.Plate.SetGrowing(_growing, fadeIn: false);
                 best.Holder.Children.InsertAtTop(best.Plate.Visual);
                 _piecesRoot!.Children.InsertAtTop(best.Holder);
                 _pieces.Add(best);
@@ -356,7 +362,7 @@ public sealed class WindowBackdrop : IDisposable
         if (_shadow != null)
         {
             var s = VisualTreeHelper.GetDpi(_content).DpiScaleX;
-            _shadow.SetPieces(pieces == null ? null : m.Shadow == null ? [] : pieces, m.Shadow ?? new PlateShadow(0, 0, 0), s, pieces == null ? null : PieceDepths(pieces));
+            _shadow.SetPieces(pieces == null ? null : m.Shadow == null ? [] : pieces, m.Shadow ?? new PlateShadow(0, 0, 0), s, pieces == null ? null : PieceDepths(pieces), growing: _growing);
         }
         RefreshLens();
     }
@@ -374,6 +380,7 @@ public sealed class WindowBackdrop : IDisposable
         var s = VisualTreeHelper.GetDpi(_content).DpiScaleX;
         var style = _pieceMaterial is { } m && m.Kind == MaterialKind.Blur ? m.Lens : Frostbar.Core.Shell.LensStyle.None;
         bool Wanted(PieceSlot slot) => slot.Piece != null && _pieceList != null && style != Frostbar.Core.Shell.LensStyle.None && capture != null;
+        var batch = capture != null ? new List<LensTarget>(_pieces.Count) : null;
         // The lenses wanted first, those let go after: the window stays out of capture through a change of list.
         foreach (var slot in _pieces)
         {
@@ -381,16 +388,18 @@ public sealed class WindowBackdrop : IDisposable
             var p = slot.Piece!;
             var lens = slot.Lens;
             bool added = lens == null;
-            lens ??= slot.Lens = new LensTarget(slot.Plate, Exclude) { Style = style, WindowExcluded = () => _excluded };
+            lens ??= slot.Lens = new LensTarget(slot.Plate, Exclude) { Style = style, WindowExcluded = IsExcludedFor };
             lens.Style = style;
+            lens.Growing = _growing;
             lens.Presence = _presence; // a piece made as the glass comes: as far in as the rest
+            lens.LightTurn = _lightTurn;
             slot.Plate.SetPresence(_presence);
             var held = slot;
             SetTone(lens, _pieceMaterial!, _ => ShowTone(held));
             lens.Behind = (luma, deviation) => Seen(held, luma, deviation);
             lens.Dark = lens.Tone?.Dark ?? _pieceMaterial!.Dark;
             ShowTone(slot);
-            if (added) capture!.Add(lens);
+            if (added) capture!.Add(lens, update: false);
             lens.Rect = _rect is { } r && p.W >= 1 && p.H >= 1
                 ? new Frostbar.Core.Shell.ScreenRect(r.Left + (int)Math.Round(p.L), r.Top + (int)Math.Round(p.T), r.Left + (int)Math.Round(p.L + p.W), r.Top + (int)Math.Round(p.T + p.H))
                 : default;
@@ -399,7 +408,12 @@ public sealed class WindowBackdrop : IDisposable
             lens.Radius = p.Radius;
             lens.Scale = s;
             Join(lens, slot, s);
-            capture!.Update(lens);
+            batch!.Add(lens);
+        }
+        if (batch is { Count: > 0 })
+        {
+            if (batch.Any(l => l.JoinMargin > 0)) _joinedMost = Math.Max(_joinedMost, JoinedPieces);
+            capture!.UpdateBatch(batch);
         }
         foreach (var slot in _pieces)
             if (!Wanted(slot) && slot.Lens != null)
@@ -418,7 +432,18 @@ public sealed class WindowBackdrop : IDisposable
     /// How far apart (DIPs) the pieces' shapes run together now (0: each its own). A panel coming out of its item or
     /// going back into it sets it at each frame, before its pieces are placed (Fades); hidden, it is none again.
     /// </summary>
-    public double Droplets { get => _droplets; set => _droplets = Math.Max(0, value); }
+    public double Droplets
+    {
+        get => _droplets;
+        set
+        {
+            double next = Math.Max(0, value);
+            bool cleared = _droplets > 0 && next == 0;
+            _droplets = next;
+            // Ensure the joined state releases even when the caller skips SetPieces on the final frame.
+            if (cleared && !_disposed && _pieceList != null && _content.IsVisible) RefreshLens();
+        }
+    }
 
     /// <summary>
     /// Diagnostics "droplets": every shown panel's pieces held running together this far (DIPs), as on their way out of
@@ -459,18 +484,36 @@ public sealed class WindowBackdrop : IDisposable
         var near = new List<(double gap, Frostbar.Core.Shell.ScreenRect rect, float radius)>();
         foreach (var other in _pieces)
         {
-            if (other == slot || other.Piece is not { } p || p.W < 1 || p.H < 1) continue;
+            if (other == slot || !other.Holder.IsVisible || other.Piece is not { } p || p.W < 1 || p.H < 1) continue;
+            if (p.Clip is { } c && (c.R <= p.L || c.L >= p.L + p.W || c.B <= p.T || c.T >= p.T + p.H)) continue;
             var b = new Frostbar.Core.Shell.ScreenRect(r.Left + (int)Math.Round(p.L), r.Top + (int)Math.Round(p.T), r.Left + (int)Math.Round(p.L + p.W), r.Top + (int)Math.Round(p.T + p.H));
             double dx = Math.Max(0, Math.Max(a.Left - b.Right, b.Left - a.Right)), dy = Math.Max(0, Math.Max(a.Top - b.Bottom, b.Top - a.Bottom));
             double gap = Math.Sqrt(dx * dx + dy * dy);
             if (gap < blend) near.Add((gap, b, p.Radius));
         }
         near.Sort((x, y) => x.gap.CompareTo(y.gap));
-        lens.Neighbours = [.. near.Take(Frostbar.Core.Shell.LensJoin.Most).Select(n => (n.rect, n.radius))];
-        lens.JoinBlend = lens.Neighbours.Length > 0 ? blend : 0;
+        int count = Math.Min(near.Count, Frostbar.Core.Shell.LensJoin.Most);
+        if (count == 0)
+        {
+            if (lens.Neighbours.Length != 0) lens.Neighbours = [];
+            lens.JoinBlend = 0;
+            return;
+        }
+        bool changed = lens.Neighbours.Length != count;
+        if (!changed)
+        {
+            for (int i = 0; i < count; i++)
+                if (lens.Neighbours[i].rect != near[i].rect || lens.Neighbours[i].radius != near[i].radius) { changed = true; break; }
+        }
+        if (changed)
+        {
+            var next = new (Frostbar.Core.Shell.ScreenRect rect, float radius)[count];
+            for (int i = 0; i < count; i++) next[i] = (near[i].rect, near[i].radius);
+            lens.Neighbours = next;
+        }
+        lens.JoinBlend = blend;
         var tint = (slot.Shown ?? _pieceMaterial ?? _material).Tint;
         lens.JoinTint = (tint.R / 255f, tint.G / 255f, tint.B / 255f, tint.A / 255f);
-        if (lens.JoinMargin > 0) _joinedMost = Math.Max(_joinedMost, JoinedPieces);
     }
 
     // ---- the shadow's depth for what lies behind the glass (2026-11-10; Core's ShadowDepth) --------------------------------
@@ -644,7 +687,7 @@ public sealed class WindowBackdrop : IDisposable
         }
         if (_lens == null)
         {
-            _lens = new LensTarget(_plate, Exclude) { Style = m.Lens, WindowExcluded = () => _excluded };
+            _lens = new LensTarget(_plate, Exclude) { Style = m.Lens, WindowExcluded = IsExcludedFor };
             capture.Add(_lens);
         }
         _lens.Style = m.Lens;
@@ -657,6 +700,7 @@ public sealed class WindowBackdrop : IDisposable
     /// <summary>Tells the lens where the plate is now (and whether it shows): it draws it again at once.</summary>
     void RefreshLens()
     {
+        if (_disposed) return;
         if (_pieces.Count > 0 || _pieceList != null)
         {
             bool wanted = _pieceList != null && _pieceMaterial is { Kind: MaterialKind.Blur } pm && pm.Lens != Frostbar.Core.Shell.LensStyle.None;
@@ -668,32 +712,162 @@ public sealed class WindowBackdrop : IDisposable
             ? new Frostbar.Core.Shell.ScreenRect(r.Left + (int)Math.Round(l), r.Top + (int)Math.Round(t), r.Left + (int)Math.Round(l + w), r.Top + (int)Math.Round(t + h))
             : default;
         _lens.Visible = _content.IsVisible && _pieceList == null; // pieces have lenses of their own
+        _lens.Growing = _growing;
         _lens.Presence = _presence;
+        _lens.LightTurn = _lightTurn;
         _lens.Radius = Roundness != null ? _plate.Radius : _material.RadiusPx;
         _lens.Scale = VisualTreeHelper.GetDpi(_content).DpiScaleX;
         capture.Update(_lens);
     }
 
-    // The lenses (the plate's, the pieces') that want the window out of capture: it goes back only when none does.
-    int _excludedBy;
+    // Independent reference counts for DDA-only exclusion (WCA_EXCLUDED_FROM_DDA) and full capture exclusion (WDA_EXCLUDEFROMCAPTURE).
+    int _wdaExcludedBy, _ddaExcludedBy;
+    // Process-wide temporary full capture exclusion count (e.g. during virtual desktop transition snapshots).
+    static int _globalExclude;
 
-    /// <summary>Leaves the pair (and the window above it) out of screen capture, or puts it back (the lens reads the screen without its own glass).</summary>
-    void Exclude(bool on)
+    /// <summary>
+    /// Temporarily excludes every live <see cref="WindowBackdrop"/> (MenuBar, Dock, AppGrid, Search, popups, etc.)
+    /// from all screen capture paths (DDA, WGC, BitBlt) using <c>WDA_EXCLUDEFROMCAPTURE</c>.
+    /// Sets <paramref name="anyNewlyExcluded"/> to true when at least one currently visible backdrop transitioned from
+    /// captured to excluded (indicating existing frames may still contain it), and sets
+    /// <paramref name="allVisibleExcluded"/> to false if any visible backdrop failed <c>SetWindowDisplayAffinity</c>.
+    /// UI thread.
+    /// </summary>
+    internal static IDisposable AcquireGlobalCaptureExclusion(out bool anyNewlyExcluded, out bool allVisibleExcluded)
     {
-        _excludedBy = Math.Max(0, _excludedBy + (on ? 1 : -1));
-        on = _excludedBy > 0;
-        if (on == _excluded) return;
-        _excluded = on;
-        uint affinity = on ? Native.WDA_EXCLUDEFROMCAPTURE : Native.WDA_NONE;
-        Native.SetWindowDisplayAffinity(_backdrop.Handle, affinity);
-        var h = new WindowInteropHelper(_content).Handle;
-        if (h != IntPtr.Zero) Native.SetWindowDisplayAffinity(h, affinity);
-        if (_above != null) Native.SetWindowDisplayAffinity(_above.Handle, affinity);
-        if (_shadow != null) Native.SetWindowDisplayAffinity(_shadow.Handle, affinity);
+        anyNewlyExcluded = false;
+        allVisibleExcluded = true;
+        bool first = _globalExclude++ == 0;
+        for (int i = Live.Count - 1; i >= 0; i--)
+        {
+            if (!Live[i].TryGetTarget(out var b) || b._disposed) { Live.RemoveAt(i); continue; }
+            if (first)
+            {
+                bool wasExcluded = b._wdaExcluded;
+                b.Exclude(true, ddaOnly: false);
+                if (!wasExcluded && b._wdaExcluded && b._content.IsVisible) anyNewlyExcluded = true;
+            }
+            if (b._content.IsVisible && !b._wdaExcluded) allVisibleExcluded = false;
+        }
+        return new GlobalExclusionScope();
     }
 
-    /// <summary>Whether the pair is left out of screen capture now (diagnostics).</summary>
-    public bool Excluded => _excluded;
+    static void ReleaseGlobalCaptureExclusion()
+    {
+        if (_globalExclude <= 0 || --_globalExclude > 0) return;
+        for (int i = Live.Count - 1; i >= 0; i--)
+        {
+            if (!Live[i].TryGetTarget(out var b) || b._disposed) { Live.RemoveAt(i); continue; }
+            b.Exclude(false, ddaOnly: false);
+        }
+    }
+
+    sealed class GlobalExclusionScope : IDisposable
+    {
+        int _disposed;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 0) ReleaseGlobalCaptureExclusion();
+        }
+    }
+
+    /// <summary>
+    /// Leaves the pair (and its shadow / above windows) out of DDA capture only (<paramref name="ddaOnly"/> = true:
+    /// visible to WGC/Snipping Tool and BitBlt screenshots) or out of all screen capture (<paramref name="ddaOnly"/> = false).
+    /// </summary>
+    void Exclude(bool on, bool ddaOnly)
+    {
+        if (_disposed) return;
+        if (ddaOnly)
+        {
+            if (!on)
+            {
+                _ddaExcludedBy = Math.Max(0, _ddaExcludedBy - 1);
+                if (_ddaExcludedBy == 0 && _ddaExcluded)
+                {
+                    _ddaExcluded = false;
+                    ApplyDdaExclusion(false);
+                }
+                return;
+            }
+            _ddaExcludedBy++;
+            if (_ddaExcluded) return;
+            if (ApplyDdaExclusion(true))
+            {
+                _ddaExcluded = true;
+                return;
+            }
+            ApplyDdaExclusion(false);
+            _ddaExcluded = false;
+            return;
+        }
+
+        if (!on)
+        {
+            _wdaExcludedBy = Math.Max(0, _wdaExcludedBy - 1);
+            if (_wdaExcludedBy == 0 && _wdaExcluded)
+            {
+                _wdaExcluded = false;
+                ApplyAffinity(Native.WDA_NONE);
+                if (_ddaExcluded) ApplyDdaExclusion(true);
+            }
+            return;
+        }
+        _wdaExcludedBy++;
+        if (_wdaExcluded) return;
+        if (ApplyAffinity(Native.WDA_EXCLUDEFROMCAPTURE))
+        {
+            _wdaExcluded = true;
+            return;
+        }
+        // Roll back any handle that succeeded so partial exclusion never leaves inconsistent state.
+        ApplyAffinity(Native.WDA_NONE);
+        if (_ddaExcluded) ApplyDdaExclusion(true);
+        _wdaExcluded = false;
+    }
+
+    void SyncExclusionToHandle(IntPtr h)
+    {
+        if (h == IntPtr.Zero) return;
+        if (_wdaExcluded && !Native.SetWindowDisplayAffinity(h, Native.WDA_EXCLUDEFROMCAPTURE))
+        {
+            ApplyAffinity(Native.WDA_NONE);
+            _wdaExcluded = false;
+        }
+        if (_ddaExcluded && !Native.SetExcludedFromDda(h, true))
+        {
+            ApplyDdaExclusion(false);
+            _ddaExcluded = false;
+        }
+    }
+
+    bool ApplyAffinity(uint affinity)
+    {
+        bool ok = Native.SetWindowDisplayAffinity(_backdrop.Handle, affinity);
+        var h = new WindowInteropHelper(_content).Handle;
+        if (h != IntPtr.Zero) ok &= Native.SetWindowDisplayAffinity(h, affinity);
+        if (_above != null) ok &= Native.SetWindowDisplayAffinity(_above.Handle, affinity);
+        if (_shadow != null) ok &= Native.SetWindowDisplayAffinity(_shadow.Handle, affinity);
+        return ok;
+    }
+
+    bool ApplyDdaExclusion(bool excluded)
+    {
+        bool ok = Native.SetExcludedFromDda(_backdrop.Handle, excluded);
+        var h = new WindowInteropHelper(_content).Handle;
+        if (h != IntPtr.Zero) ok &= Native.SetExcludedFromDda(h, excluded);
+        if (_above != null) ok &= Native.SetExcludedFromDda(_above.Handle, excluded);
+        if (_shadow != null) ok &= Native.SetExcludedFromDda(_shadow.Handle, excluded);
+        return ok;
+    }
+
+    bool IsExcludedFor(bool ddaOnly) => ddaOnly ? (_ddaExcluded || _wdaExcluded) : _wdaExcluded;
+
+    /// <summary>Whether the pair is left out of the active lens capture path now (diagnostics).</summary>
+    public bool Excluded => _ddaExcluded || _wdaExcluded;
+
+    /// <summary>Whether the pair is hidden from screenshots / screen sharing via <c>WDA_EXCLUDEFROMCAPTURE</c>.</summary>
+    public bool ExcludedFromScreenshots => _wdaExcluded;
 
     CompositionWindow? _above;
     Windows.UI.Composition.ContainerVisual? _aboveRoot;
@@ -713,7 +887,7 @@ public sealed class WindowBackdrop : IDisposable
             _above = new CompositionWindow(WindowRect() ?? LayoutRect() ?? new RECT(0, 0, 1, 1), clickThrough: true, owner);
             _aboveRoot = Composition.Compositor.CreateContainerVisual();
             _above.SetRoot(_aboveRoot);
-            if (_excluded) Native.SetWindowDisplayAffinity(_above.Handle, Native.WDA_EXCLUDEFROMCAPTURE);
+            SyncExclusionToHandle(_above.Handle);
             if (_content.IsVisible) _above.Show();
             return _aboveRoot;
         }
@@ -742,13 +916,14 @@ public sealed class WindowBackdrop : IDisposable
     public Windows.UI.Composition.ContainerVisual Overlay { get; }
 
     /// <summary>Leave room around the plate (for a shadow, or a menu's margin), in DIPs.</summary>
-    public Thickness Inset { get => _inset; set { _inset = value; QueueCheck(); } }
+    public Thickness Inset { get => _inset; set { _inset = value; QueueCheck(force: true); } }
 
     /// <summary>The plate's material as last set (diagnostics).</summary>
     public Material Material => _material;
 
     public void SetMaterial(Material m)
     {
+        if (_disposed) return;
         _material = m;
         SetLens(m);
         _plateShown = null;
@@ -774,7 +949,7 @@ public sealed class WindowBackdrop : IDisposable
 
     void PointAt(Point p)
     {
-        if (!_pointerLight) return;
+        if (_disposed || !_pointerLight) return;
         float s = (float)VisualTreeHelper.GetDpi(_content).DpiScaleX;
         var glow = new System.Numerics.Vector2(GlowX * s, GlowY * s);
         var rim = new System.Numerics.Vector2(RimX * s, RimY * s);
@@ -791,6 +966,7 @@ public sealed class WindowBackdrop : IDisposable
     /// <summary>The pointer light goes from the plate and every piece.</summary>
     void LightOff()
     {
+        if (_disposed) return;
         _plate.SetPointLight(null, default, default);
         foreach (var slot in _pieces) slot.Plate.SetPointLight(null, default, default);
     }
@@ -808,6 +984,7 @@ public sealed class WindowBackdrop : IDisposable
     /// </summary>
     public void FadePlate(float opacity, double ms, bool smooth = false)
     {
+        if (_disposed) return;
         // The plate and its shadow (in its own window) together.
         var faded = new List<Windows.UI.Composition.Visual> { _plate.Visual };
         if (_shadow != null) faded.Add(_shadow.Visual);
@@ -828,6 +1005,7 @@ public sealed class WindowBackdrop : IDisposable
     // ---- the glass coming by its lens, not by a fade (ADR-016's materializing; the user's "A レンズの強さで実体化", 2026-10-23) ----
 
     float _presence = 1;
+    float? _lightTurn;
     bool _presenting;
 
     /// <summary>The glass's presence now (diagnostics), and whether it comes by its lens (true) or by its fade.</summary>
@@ -870,8 +1048,32 @@ public sealed class WindowBackdrop : IDisposable
     /// fades call it at each frame. <paramref name="fade"/>: faded whatever it could do (Accessibility's "Reduce motion":
     /// the lens's magnification and bend growing in is a motion; its fade out already went by its fade).
     /// </summary>
-    public void Appear(float k, float? presence = null, bool fade = false)
+    bool _growing;
+
+    /// <summary>
+    /// The glass grows out of its item or goes back into it (Fades' materializing): its plates' rim shapes are not drawn
+    /// meanwhile, and come in faded once it has grown (<see cref="Plate.SetGrowing"/>; pieces placed meanwhile too).
+    /// </summary>
+    public bool Growing
     {
+        get => _growing;
+        set
+        {
+            if (value == _growing) return;
+            _growing = value;
+            if (_lens != null) _lens.Growing = value;
+            foreach (var slot in _pieces) if (slot.Lens != null) slot.Lens.Growing = value;
+            _plate.SetGrowing(value, fadeIn: !value);
+            foreach (var slot in _pieces) slot.Plate.SetGrowing(value, fadeIn: !value);
+            if (!value && _shadow != null && _pieceList != null && _pieceMaterial is { Shadow: { } look })
+                _shadow.SetPieces(_pieceList, look, VisualTreeHelper.GetDpi(_content).DpiScaleX, PieceDepths(_pieceList), growing: false);
+            if (!value && _content.IsVisible) RefreshLens();
+        }
+    }
+
+    public void Appear(float k, float? presence = null, bool fade = false, float? lightTurn = null, bool deferRepaint = false)
+    {
+        if (_disposed) return;
         if (!fade && Presents)
         {
             if (!_presenting)
@@ -879,31 +1081,41 @@ public sealed class WindowBackdrop : IDisposable
                 _presenting = true;
                 FadePlate(1, 0); // whole: the presence brings it in
             }
-            Present(presence ?? k);
+            Present(presence ?? k, lightTurn, deferRepaint);
             return;
         }
         if (_presenting)
         {
             _presenting = false;
-            Present(1);
+            Present(1, null);
         }
         FadePlate(k, 0);
     }
 
     /// <summary>The glass's presence: the plate and pieces (what lies over their lenses), the shadow, the lenses drawn again.</summary>
-    void Present(float k)
+    void Present(float k, float? lightTurn = null, bool deferRepaint = false)
     {
         k = Math.Clamp(k, 0, 1);
-        if (k == _presence) return;
+        bool presenceChanged = k != _presence;
+        bool turnChanged = lightTurn != _lightTurn;
+        if (!presenceChanged && !turnChanged) return;
         _presence = k;
-        _plate.SetPresence(k);
-        foreach (var slot in _pieces) slot.Plate.SetPresence(k);
-        if (_shadow != null) { _shadow.Visual.StopAnimation("Opacity"); _shadow.Visual.Opacity = k; }
+        _lightTurn = lightTurn;
+        if (presenceChanged)
+        {
+            _plate.SetPresence(k);
+            foreach (var slot in _pieces) slot.Plate.SetPresence(k);
+            if (_shadow != null) { _shadow.Visual.StopAnimation("Opacity"); _shadow.Visual.Opacity = k; }
+        }
         if (LensCapture.Current is not { } capture) return;
+        // During panel materialization, Stepped -> PlacePieces -> SetPieces updates and draws every piece right after
+        // Appear; defer Repaint for piece-based backdrops so each frame draws and traces once instead of twice.
+        bool skipRepaint = deferRepaint && _pieces.Count > 0;
         foreach (var lens in MyLenses())
         {
             lens.Presence = k;
-            capture.Repaint(lens);
+            lens.LightTurn = lightTurn;
+            if (!skipRepaint) capture.Repaint(lens);
         }
     }
 
@@ -925,6 +1137,7 @@ public sealed class WindowBackdrop : IDisposable
     /// </summary>
     public void SetPlateBounds((float l, float t, float w, float h)? px)
     {
+        if (_disposed) return;
         _plateBounds = px;
         if (px is { } b)
         {
@@ -944,7 +1157,8 @@ public sealed class WindowBackdrop : IDisposable
         if (!double.IsFinite(_content.Left) || !double.IsFinite(_content.Top) || !(w > 0) || !(h > 0)) return null;
         var s = VisualTreeHelper.GetDpi(_content);
         int l = AsWpf(_content.Left * s.DpiScaleX), t = AsWpf(_content.Top * s.DpiScaleY);
-        return new RECT(l, t, l + AsWpf(w * s.DpiScaleX), t + AsWpf(h * s.DpiScaleY));
+        int r = AsWpf((_content.Left + w) * s.DpiScaleX), b = AsWpf((_content.Top + h) * s.DpiScaleY);
+        return new RECT(l, t, r, b);
     }
 
     /// <summary>
@@ -961,23 +1175,37 @@ public sealed class WindowBackdrop : IDisposable
     }
 
     /// <summary>Re-reads the real window rectangle after layout and rendering (coalesced).</summary>
-    void QueueCheck()
+    void QueueCheck(bool force = false)
     {
-        if (_checkQueued) return;
+        if (force) _forceCheck = true;
+        if (_disposed || _checkQueued) return;
         _checkQueued = true;
-        _content.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () => { _checkQueued = false; Sync(WindowRect()); });
+        _content.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, () =>
+        {
+            _checkQueued = false;
+            bool f = _forceCheck;
+            _forceCheck = false;
+            if (!_disposed) Sync(WindowRect(), f);
+        });
     }
 
-    void Sync(RECT? rect)
+    void Sync(RECT? rect, bool force = false)
     {
-        if (_syncing || rect is not { } r || r.Width <= 0 || r.Height <= 0) return;
+        if (_disposed || _syncing || rect is not { } r || r.Width <= 0 || r.Height <= 0) return;
+        var s = VisualTreeHelper.GetDpi(_content);
+        float l = (float)(_inset.Left * s.DpiScaleX), t = (float)(_inset.Top * s.DpiScaleY);
+        var platePx = _plateBounds ?? (l, t, r.Width - l - (float)(_inset.Right * s.DpiScaleX), r.Height - t - (float)(_inset.Bottom * s.DpiScaleY));
+        bool vis = _content.IsVisible;
+        if (!force && _rect is { } cur
+            && cur.Left == r.Left && cur.Top == r.Top && cur.Right == r.Right && cur.Bottom == r.Bottom
+            && _platePx == platePx && _syncedVisible == vis)
+            return;
         _syncing = true;
         try
         {
             _backdrop.Move(r);
-            var s = VisualTreeHelper.GetDpi(_content);
-            float l = (float)(_inset.Left * s.DpiScaleX), t = (float)(_inset.Top * s.DpiScaleY);
-            _platePx = _plateBounds ?? (l, t, r.Width - l - (float)(_inset.Right * s.DpiScaleX), r.Height - t - (float)(_inset.Bottom * s.DpiScaleY));
+            _platePx = platePx;
+            _syncedVisible = vis;
             _plate.SetBounds(_platePx.l, _platePx.t, _platePx.w, _platePx.h);
             // keep the content right above its backdrop
             var h = new WindowInteropHelper(_content).Handle;
@@ -997,6 +1225,8 @@ public sealed class WindowBackdrop : IDisposable
 
     public void Dispose()
     {
+        if (_disposed) return;
+        _disposed = true;
         Live.RemoveAll(w => !w.TryGetTarget(out var b) || ReferenceEquals(b, this));
         if (_lens != null) LensCapture.Current?.Remove(_lens, withPlate: true);
         _lens = null;

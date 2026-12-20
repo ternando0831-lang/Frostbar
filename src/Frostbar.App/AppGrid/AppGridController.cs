@@ -43,7 +43,7 @@ namespace Frostbar.App.AppGrid;
 /// </summary>
 public sealed class AppGridController : IDisposable
 {
-    const double DragStart = 6, FlyBackSeconds = Motion.GridFlyBack / 1000;
+    const double DragStart = 6, FlyBackSeconds = Motion.GridFlyBack / 1000, CarryLiftScale = 1.08;
     /// <summary>How far past the open folder's panel a carried app goes before the folder closes and it is over the grid (DIPs).</summary>
     const double FolderLeave = 40;
     /// <summary>The open folder's sides that turn its pages while an app is carried there (DIPs in from the panel's edge).</summary>
@@ -99,6 +99,7 @@ public sealed class AppGridController : IDisposable
     int _edgeSide;
     Vector _grab;               // from the pointer to the icon's centre where it was picked up (DIPs)
     POINT _carriedAt;           // the picture's centre on the screen (pixels)
+    double _carryScale = 1;     // slight lift scale while dragging (1.08x; 1x with reduced motion or animations off)
     bool _overShelf;
     Dock.DragImage? _carryImage;
     /// <summary>Whose picture is carried (and flies after it is let go): read from the scene each time (icons load meanwhile).</summary>
@@ -172,7 +173,7 @@ public sealed class AppGridController : IDisposable
         var arranged = AppGridModel.Arrange(apps.Select(a => new GridApp(a.Name, a.ParsingName)), CultureInfo.CurrentUICulture);
         if (arranged.SequenceEqual(_apps)) return;
         Log.Info($"app grid: {arranged.Count} apps");
-        if (_carried != null) CancelPointer();
+        if (_down != null || _carried != null) CancelPointer();
         _menu.Close(); // its app's index changes
         CloseFolder(animate: false);
         _apps = arranged;
@@ -226,12 +227,13 @@ public sealed class AppGridController : IDisposable
             Ensure();
             return;
         }
-        if (_carried != null) CancelPointer();
+        if (_down != null || _carried != null) CancelPointer();
         CloseFolder(animate: false); // laid out for the old cells
         _area = area;
         _layout = layout;
         if (_window == null)
         {
+            ShellStyles.EnsureInstalled(_theme.Current);
             var sw = Stopwatch.StartNew();
             _window = new AppGridWindow(Material(_theme.Current), _strings()["search.placeholder"]);
             _window.QueryChanged += Filter;
@@ -338,10 +340,11 @@ public sealed class AppGridController : IDisposable
         Ensure();
         var w = _window!;
         var fg = Native.GetForegroundWindow();
-        if (fg != w.Handle) _previous = fg;
+        if (fg != w.Handle) _previous = VirtualDesktops.CanRestoreFocus(fg) ? fg : IntPtr.Zero;
         _surfaces!.CheckDevice();
         CancelPointer();
         CloseFolder(animate: false);
+        w.ResetComposing();
         w.Field.Clear();
         Filter(); // the arrangement (also when an IME composition was cut off by the last closing)
         _scene!.GoTo(_page, animate: false);
@@ -382,11 +385,12 @@ public sealed class AppGridController : IDisposable
         if (_window == null || !_window.IsVisible || _closing) return;
         _closing = true;
         _menu.Close();
+        _window.ResetComposing();
         EndRename(commit: true);
         CancelPointer();
         if (_flying >= 0) Landed(); // no picture left flying over a grid that goes
         _window.IsHitTestVisible = false;
-        if (restore && _previous != IntPtr.Zero && Native.IsWindow(_previous)) WindowActions.ForceForeground(_previous);
+        if (restore && VirtualDesktops.CanRestoreFocus(_previous)) WindowActions.ForceForeground(_previous);
         if (!Animations || _scene == null) { FinishClosing(); return; }
         // Fading, it lets presses through to what is behind it (a click into the app just opened was lost on it).
         Fades.PassPresses(_window);
@@ -395,6 +399,19 @@ public sealed class AppGridController : IDisposable
         _closeTimer ??= new DispatcherTimer(TimeSpan.FromMilliseconds(AppGridScene.CloseMs + 30), DispatcherPriority.Normal, (_, _) => FinishClosing(), _ui);
         _closeTimer.Stop();
         _closeTimer.Start();
+    }
+
+    /// <summary>Hides the app grid immediately without waiting for its fade-out (e.g. when switching virtual desktops). Returns true if it was visible or closing.</summary>
+    public bool CloseImmediately()
+    {
+        if (_window == null || (!_window.IsVisible && !_closing)) return false;
+        _menu.CloseImmediately();
+        _window.ResetComposing();
+        EndRename(commit: true);
+        CancelPointer();
+        if (_flying >= 0) Landed();
+        FinishClosing(hide: true);
+        return true;
     }
 
     /// <summary>The end of a closing: hidden and small again (or, <paramref name="hide"/> false, back as it was: reopened).</summary>
@@ -521,6 +538,12 @@ public sealed class AppGridController : IDisposable
                 if (_window.Field.Text.Length > 0) _window.Field.Clear(); else Close(restore: true);
                 break;
             case Key.Left or Key.Right:
+                if (_window.SearchFocused && _window.Field.Text.Length > 0)
+                {
+                    var field = _window.Field;
+                    bool atEdge = field.SelectionLength == 0 && (e.Key == Key.Left ? field.CaretIndex == 0 : field.CaretIndex == field.Text.Length);
+                    if (!atEdge) break;
+                }
                 e.Handled = true;
                 int dx = e.Key == Key.Left ? -1 : 1;
                 if (searching) Choose(GridPaging.Move(_selection, dx, 0, columns, _shown.Count));
@@ -763,6 +786,7 @@ public sealed class AppGridController : IDisposable
     void Lift(Box icon, Point down)
     {
         _grab = new Vector(icon.X + icon.Width / 2 - down.X, icon.Y + icon.Height / 2 - down.Y);
+        _carryScale = Animations && !ReduceMotion.Calms("dragLift") ? CarryLiftScale : 1;
         _overShelf = false;
         _over = _into = -1;
         _edgeSide = 0;
@@ -778,7 +802,7 @@ public sealed class AppGridController : IDisposable
         if (_carried == null || !Native.GetCursorPos(out var c)) return;
         double s = _mon.Scale;
         _carriedAt = new POINT { X = c.X + (int)Math.Round(_grab.X * s), Y = c.Y + (int)Math.Round(_grab.Y * s) };
-        ShowCarried(_carriedAt);
+        ShowCarried(_carriedAt, _carryScale);
         // The Dock keeps apps, not folders.
         bool over = !_carried.IsFolder && Shelf()?.Carry(_apps[_carried.App].ParsingName, c.X, c.Y) == true;
         if (over != _overShelf) Log.Debug($"app grid: the carried app is {(over ? "over a place in the Dock" : "away from the Dock")}");
@@ -861,8 +885,17 @@ public sealed class AppGridController : IDisposable
         _window?.DimField(false);
         _scene!.SetFolders(_rest);
         _gap = -2; // shown anew below
-        // Its apps go back to the grid's layer once the panel has faded: the arrangement is shown again then.
-        _scene.Close(Animations, () => { if (_carried != null && !_inFolder) _scene?.Arrange(_shown, _gap); });
+        // Its apps go back to the grid's layer once the panel has faded: the arrangement is shown again then
+        // (even if the user dropped the carried app before the folder's close animation finished).
+        _scene.Close(Animations, () =>
+        {
+            if (_carried != null && !_inFolder) _scene?.Arrange(_shown, _gap);
+            else if (_carried == null && _openKey == null)
+            {
+                _scene?.Arrange(_shown, _flyingInFolder ? -1 : _flying);
+                if (_selection >= 0 && _selection < _shown.Count) _scene?.Select(_selection);
+            }
+        });
         MoveGap(Math.Min(folder + 1, GridArrangement.Room(_rest))); // out of the hidden apps' folder: before it
         Carry(p);
     }
@@ -931,14 +964,14 @@ public sealed class AppGridController : IDisposable
         Log.Debug($"app grid: turned to page {page + 1} under the carried app");
     }
 
-    void ShowCarried(POINT centre) => ShowCarried(centre.X, centre.Y);
+    void ShowCarried(POINT centre, double scale = 1) => ShowCarried(centre.X, centre.Y, scale);
 
-    void ShowCarried(double x, double y)
+    void ShowCarried(double x, double y, double scale = 1)
     {
         if (_scene == null || _layout == null) return;
         if (_picture == null || _scene.IconOf(_picture) is not { } picture) return;
         _carryImage ??= new Dock.DragImage();
-        _carryImage.Show(picture, (float)Math.Round(_layout.IconSize * _mon.Scale), x, y, 1f);
+        _carryImage.Show(picture, (float)Math.Round(_layout.IconSize * _mon.Scale * scale), x, y, 1f);
     }
 
     /// <summary>
@@ -989,7 +1022,12 @@ public sealed class AppGridController : IDisposable
                 next = GridArrangement.Insert(_rest, _gap, carried);
                 land = _gap;
             }
-            if (next != null && _fromFolder != null && !landInFolder) next = GridArrangement.Settle(next, _fromFolder, _apps);
+            if (next != null && _fromFolder != null && !landInFolder)
+            {
+                next = GridArrangement.Settle(next, _fromFolder, _apps);
+                // Re-resolve the landing index in case settling dissolved or removed the source folder.
+                land = next.FindIndex(t => t.IsFolder ? t.Apps.Contains(carried.App) : t.App == carried.App);
+            }
         }
         bool wasInFolder = _inFolder;
         string? from = _fromFolder;
@@ -1000,6 +1038,9 @@ public sealed class AppGridController : IDisposable
         _inFolder = false;
         _edgeSide = 0;
         EndPress();
+        // If the app was carried out of a folder and dropped while its close fade was still running, finish closing
+        // now so its members move back to the grid layer before Arrange places them.
+        if (!landInFolder && _openKey == null && _scene.OpenFolder != null) _scene.Close(animate: false);
         if (next != null)
         {
             string what = landInFolder ? "moved in its folder"
@@ -1066,7 +1107,8 @@ public sealed class AppGridController : IDisposable
         if (_flying < 0) { _flyClock?.Stop(); return; }
         double t = Math.Min(1, _flyWatch.Elapsed.TotalSeconds / FlyBackSeconds);
         double k = Motion.Out(t);
-        ShowCarried(_flyFrom.X + (_flyTo.X - _flyFrom.X) * k, _flyFrom.Y + (_flyTo.Y - _flyFrom.Y) * k);
+        double scale = _carryScale + (1.0 - _carryScale) * k;
+        ShowCarried(_flyFrom.X + (_flyTo.X - _flyFrom.X) * k, _flyFrom.Y + (_flyTo.Y - _flyFrom.Y) * k, scale);
         if (t >= 1) Landed();
     }
 
@@ -1511,7 +1553,7 @@ public sealed class AppGridController : IDisposable
             var check = new AppSettings();
             check.AppGrid.Arrangement = places;
             SettingsValidator.Normalize(check);
-            if (_carried != null) CancelPointer();
+            if (_down != null || _carried != null) CancelPointer();
             CloseFolder(animate: false);
             _menu.Close();
             _settings.AppGrid.Arrangement = check.AppGrid.Arrangement;

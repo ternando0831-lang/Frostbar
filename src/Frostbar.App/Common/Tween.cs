@@ -39,7 +39,7 @@ public static class Tween
     /// <summary>Moves <paramref name="o"/>'s <paramref name="p"/> (a double) from where it is to <paramref name="to"/>.</summary>
     public static void To(DependencyObject o, DependencyProperty p, double to, double ms, Func<double, double>? ease = null, Action? done = null)
     {
-        double from = Take(o, p) is double d ? d : to;
+        double from = Take(o, p) is double d && double.IsFinite(d) ? d : to;
         Start(new Run([(o, p)], k => o.SetValue(p, from + (to - from) * k), ms, ease ?? Out, done));
     }
 
@@ -61,7 +61,7 @@ public static class Tween
             object from = Take(o, prop);
             Func<double, object> at = (from, p.To) switch
             {
-                (double a, double z) => k => a + (z - a) * k,
+                (double a, double z) => double.IsFinite(a) ? k => a + (z - a) * k : k => z,
                 (Thickness a, Thickness z) => k => new Thickness(a.Left + (z.Left - a.Left) * k, a.Top + (z.Top - a.Top) * k,
                     a.Right + (z.Right - a.Right) * k, a.Bottom + (z.Bottom - a.Bottom) * k),
                 _ => throw new ArgumentException($"Tween.Together moves doubles and thicknesses: {prop.Name} is {from?.GetType().Name}, to {p.To?.GetType().Name}"),
@@ -78,8 +78,8 @@ public static class Tween
     /// </summary>
     public static void To(ScaleTransform s, double to, double ms, Func<double, double>? ease = null, Action? done = null)
     {
-        double fromX = Take(s, ScaleTransform.ScaleXProperty) is double x ? x : to;
-        double fromY = Take(s, ScaleTransform.ScaleYProperty) is double y ? y : to;
+        double fromX = Take(s, ScaleTransform.ScaleXProperty) is double x && double.IsFinite(x) ? x : to;
+        double fromY = Take(s, ScaleTransform.ScaleYProperty) is double y && double.IsFinite(y) ? y : to;
         Start(new Run([(s, ScaleTransform.ScaleXProperty), (s, ScaleTransform.ScaleYProperty)], k =>
         {
             s.ScaleX = fromX + (to - fromX) * k;
@@ -100,7 +100,7 @@ public static class Tween
     public static void To(SolidColorBrush b, Color to, double ms, Func<double, double>? ease = null, Action? done = null)
     {
         var from = Take(b, SolidColorBrush.ColorProperty) is Color c ? c : to;
-        static byte Mix(byte a, byte z, double k) => (byte)Math.Round(a + (z - a) * k);
+        static byte Mix(byte a, byte z, double k) => (byte)Math.Clamp(Math.Round(a + (z - a) * k), 0, 255);
         Start(new Run([(b, SolidColorBrush.ColorProperty)], k => b.Color = Color.FromArgb(Mix(from.A, to.A, k), Mix(from.R, to.R, k), Mix(from.G, to.G, k), Mix(from.B, to.B, k)),
             ms, ease ?? Linear, done));
     }

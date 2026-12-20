@@ -34,22 +34,37 @@ public sealed class EverythingClient : IDisposable
     readonly Thread _thread;
     HwndSource? _reply;
     Dispatcher? _dispatcher;
+    volatile bool _disposed;
     int _nextId = 0x4D430000; // "MC" and a counter
 
     public EverythingClient()
     {
-        using var ready = new ManualResetEventSlim();
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _thread = new Thread(() =>
         {
-            _reply = new HwndSource(new HwndSourceParameters("Frostbar.Everything") { WindowStyle = 0, ParentWindow = new IntPtr(-3) /*HWND_MESSAGE*/ });
-            _reply.AddHook(Hook);
-            _dispatcher = Dispatcher.CurrentDispatcher;
-            ready.Set();
-            Dispatcher.Run();
+            HwndSource? reply = null;
+            try
+            {
+                reply = new HwndSource(new HwndSourceParameters("Frostbar.Everything") { WindowStyle = 0, ParentWindow = new IntPtr(-3) /*HWND_MESSAGE*/ });
+                reply.AddHook(Hook);
+                _reply = reply;
+                _dispatcher = Dispatcher.CurrentDispatcher;
+                Dispatcher.CurrentDispatcher.UnhandledException += (_, e) => { Log.Error("everything: unhandled exception", e.Exception); e.Handled = true; };
+            }
+            catch (Exception ex) { Log.Warn("everything: reply window could not be made", ex); }
+            finally { ready.TrySetResult(reply != null); }
+            try
+            {
+                if (reply != null && !_disposed) Dispatcher.Run();
+            }
+            finally
+            {
+                try { Interlocked.Exchange(ref _reply, null)?.Dispose(); } catch (Exception) { }
+            }
         }) { IsBackground = true, Name = "everything replies" };
         _thread.SetApartmentState(ApartmentState.STA);
         _thread.Start();
-        ready.Wait(5000);
+        ready.Task.Wait(5000);
     }
 
     static IntPtr Window()
@@ -97,7 +112,12 @@ public sealed class EverythingClient : IDisposable
     public List<FoundItem>? Search(string text, int max, int timeoutMs = 1000)
     {
         var h = Window();
-        if (h == IntPtr.Zero || _reply == null) return null;
+        var reply = _reply;
+        if (_disposed || h == IntPtr.Zero || reply == null) return null;
+        IntPtr replyHwnd;
+        try { replyHwnd = reply.Handle; }
+        catch (ObjectDisposedException) { return null; }
+        if (replyHwnd == IntPtr.Zero) return null;
         string q = text.Replace("\"", "").Trim();
         if (q.Length == 0) return [];
         string search = $"{q} !\\appdata\\ !c:\\windows\\ !c:\\programdata\\ !\"c:\\program files\" !\"c:\\program files (x86)\" !\\$recycle.bin\\ !\"\\system volume information\\\" !\\node_modules\\ !\\.git\\ !\\obj\\ !\\bin\\debug\\ !\\bin\\release\\";
@@ -108,11 +128,11 @@ public sealed class EverythingClient : IDisposable
         {
             byte[] chars = Encoding.Unicode.GetBytes(search + "\0");
             byte[] body = new byte[28 + chars.Length];
-            Put(body, 0, unchecked((uint)_reply.Handle.ToInt64())); // reply_hwnd (a window handle fits in 32 bits)
-            Put(body, 4, id);                                       // reply_copydata_message: our id in dwData
-            Put(body, 8, 0);                                        // search_flags: no case, no whole word, no path, no regex
-            Put(body, 12, 0);                                       // offset
-            Put(body, 16, (uint)max);                               // max_results
+            Put(body, 0, unchecked((uint)replyHwnd.ToInt64())); // reply_hwnd (a window handle fits in 32 bits)
+            Put(body, 4, id);                                   // reply_copydata_message: our id in dwData
+            Put(body, 8, 0);                                    // search_flags: no case, no whole word, no path, no regex
+            Put(body, 12, 0);                                   // offset
+            Put(body, 16, (uint)max);                           // max_results
             Put(body, 20, REQUEST_FULL_PATH_AND_FILE_NAME | REQUEST_DATE_MODIFIED);
             Put(body, 24, SORT_DATE_MODIFIED_DESCENDING);
             Buffer.BlockCopy(chars, 0, body, 28, chars.Length);
@@ -121,7 +141,7 @@ public sealed class EverythingClient : IDisposable
             {
                 Marshal.Copy(body, 0, mem, body.Length);
                 var cds = new COPYDATASTRUCT { dwData = new IntPtr(COPYDATA_QUERY2W), cbData = body.Length, lpData = mem };
-                if (SendMessageTimeout(h, 0x004A, _reply.Handle, ref cds, Native.SMTO_ABORTIFHUNG, (uint)timeoutMs, out var ok) == IntPtr.Zero || ok == IntPtr.Zero)
+                if (SendMessageTimeout(h, 0x004A, replyHwnd, ref cds, Native.SMTO_ABORTIFHUNG, (uint)timeoutMs, out var ok) == IntPtr.Zero || ok == IntPtr.Zero)
                     return null;
             }
             finally { Marshal.FreeHGlobal(mem); }
@@ -131,6 +151,7 @@ public sealed class EverythingClient : IDisposable
         finally
         {
             lock (_pending) _pending.Remove(id);
+            p.Done.Dispose();
         }
     }
 
@@ -179,7 +200,18 @@ public sealed class EverythingClient : IDisposable
 
     public void Dispose()
     {
+        _disposed = true;
         // Not InvokeShutdown: it waits for the other thread (M2: a waiting shutdown hung the exit).
-        try { _dispatcher?.BeginInvokeShutdown(DispatcherPriority.Normal); } catch (Exception) { }
+        var dispatcher = _dispatcher;
+        if (dispatcher == null) return;
+        try
+        {
+            dispatcher.BeginInvoke(DispatcherPriority.Normal, () =>
+            {
+                try { Interlocked.Exchange(ref _reply, null)?.Dispose(); } catch (Exception) { }
+            });
+            dispatcher.BeginInvokeShutdown(DispatcherPriority.Normal);
+        }
+        catch (Exception) { }
     }
 }

@@ -20,6 +20,7 @@ sealed class BarPlates
     readonly CompositionSpriteShape _plate, _light;
     readonly CompositionColorBrush _fill;
     readonly CompositionRadialGradientBrush _glow;
+    Vector2 _lastOffset, _lastSize;
 
     // PressLight's light, in DIPs: 40 → 210 over its spread, alpha 0.6 → 0.12, then gone over its fade.
     const float FromRadius = 40, ToRadius = 210, FromAlpha = 0.6f, ToAlpha = 0.12f;
@@ -59,15 +60,47 @@ sealed class BarPlates
     /// </summary>
     public void Show(object item, (float x, float y, float w, float h) px, float radius, Windows.UI.Color color, Vector2? press, bool animate, float scale)
     {
-        bool same = ReferenceEquals(item, Item) && Shown;
+        bool wasShown = Shown;
+        bool same = ReferenceEquals(item, Item) && wasShown;
+        var toOffset = new Vector2(px.x, px.y);
+        var toSize = new Vector2(px.w, px.h);
+        bool slide = wasShown && !same && press == null && animate && !Frostbar.App.Common.ReduceMotion.On
+            && MathF.Abs(toOffset.X - _lastOffset.X) < 300 * scale;
         Item = item;
         Shown = true;
-        _visual.Size = new Vector2(px.x + px.w + 1, px.y + px.h + 1);
-        _geometry.Offset = new Vector2(px.x, px.y);
-        _geometry.Size = new Vector2(px.w, px.h);
         _geometry.CornerRadius = new Vector2(radius, radius);
         _fill.Color = color;
         _visual.IsVisible = true;
+        if (same && press == null && toOffset == _lastOffset && toSize == _lastSize) return;
+        if (slide)
+        {
+            float maxX = MathF.Max(MathF.Max(_visual.Size.X, _lastOffset.X + _lastSize.X + 1), px.x + px.w + 1);
+            float maxY = MathF.Max(MathF.Max(_visual.Size.Y, _lastOffset.Y + _lastSize.Y + 1), px.y + px.h + 1);
+            _visual.Size = new Vector2(maxX, maxY);
+            var ease = _c.CreateCubicBezierEasingFunction(new Vector2(0.33f, 1f), new Vector2(0.68f, 1f));
+            var dur = TimeSpan.FromMilliseconds(90);
+            var off = _c.CreateVector2KeyFrameAnimation();
+            off.InsertKeyFrame(1f, toOffset, ease);
+            off.Duration = dur;
+            _geometry.StartAnimation("Offset", off);
+            var sz = _c.CreateVector2KeyFrameAnimation();
+            sz.InsertKeyFrame(1f, toSize, ease);
+            sz.Duration = dur;
+            _geometry.StartAnimation("Size", sz);
+            _lastOffset = toOffset;
+            _lastSize = toSize;
+            _visual.StopAnimation("Opacity");
+            _visual.Opacity = 1;
+            _light.FillBrush = null;
+            return;
+        }
+        _geometry.StopAnimation("Offset");
+        _geometry.StopAnimation("Size");
+        _visual.Size = new Vector2(px.x + px.w + 1, px.y + px.h + 1);
+        _geometry.Offset = toOffset;
+        _geometry.Size = toSize;
+        _lastOffset = toOffset;
+        _lastSize = toSize;
         if (press is { } at && animate)
         {
             Presses++;

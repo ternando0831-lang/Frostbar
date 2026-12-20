@@ -600,15 +600,17 @@ public class DockModelTests
     static RunningWindow Away(long h, string app, bool minimized = false) => W(h, app, minimized) with { Elsewhere = true };
 
     /// <summary>
-    /// An app whose windows are all on another virtual desktop runs: a click brings one forward (Windows goes to that
-    /// desktop) instead of starting it again (before 2026-10-15 its cloaked windows were not counted).
+    /// An app whose windows are all on another virtual desktop still shows as running in the Dock, but left-clicking it
+    /// launches on the current desktop instead of jumping back to the other desktop (2026-12-02).
     /// </summary>
     [Fact]
-    public void An_app_on_another_desktop_is_brought_forward_not_started_again()
+    public void An_app_only_on_another_desktop_launches_on_this_desktop()
     {
         var items = Build([P("a")], [Away(7, "a")], null, new List<string>());
         Assert.True(items[0].Running);
-        Assert.Equal(new DockClick(DockAction.Activate, 7), DockModel.Click(items[0], true));
+        Assert.False(items[0].RunningHere);
+        Assert.Equal(new DockClick(DockAction.Launch, 0), DockModel.Click(items[0], true));
+        Assert.Equal(new DockClick(DockAction.Launch, 0), DockModel.Click(items[0], false));
     }
 
     [Fact]
@@ -645,17 +647,19 @@ public class DockModelTests
     }
 
     /// <summary>
-    /// In front with nothing shown here: a window moved to another desktop while in front stays the foreground window,
-    /// hidden there (2026-10-15, vd-probe). A click brings it forward (to its desktop); "minimize" did nothing.
+    /// An app with windows only on another desktop is never treated as active on this desktop (and launches here on
+    /// click); when it also has a minimized window here, clicking restores this desktop's minimized window.
     /// </summary>
     [Fact]
-    public void The_front_app_with_nothing_shown_here_is_brought_forward()
+    public void The_front_app_with_nothing_shown_here_launches_or_restores_here()
     {
         var away = Build([P("a")], [Away(4, "a")], "a", new List<string>());
-        Assert.True(away[0].Active);
-        Assert.Equal(new DockClick(DockAction.Activate, 4), DockModel.Click(away[0], true));
-        // Only minimized here (and one away): the minimized one comes back.
+        Assert.False(away[0].Active);
+        Assert.Equal(new DockClick(DockAction.Launch, 0), DockModel.Click(away[0], true));
+        // Only minimized here (and one away): the minimized one on this desktop comes back.
         var minimized = Build([P("a")], [Away(4, "a"), W(5, "a", minimized: true)], "a", new List<string>());
+        Assert.True(minimized[0].RunningHere);
+        Assert.True(minimized[0].Active);
         Assert.Equal(new DockClick(DockAction.Activate, 5), DockModel.Click(minimized[0], true));
     }
 }

@@ -105,10 +105,16 @@ public sealed class AudioService : IDisposable
 {
     static Guid _context = Guid.NewGuid();
     readonly Dispatcher _ui;
-    readonly IMMDeviceEnumerator _enumerator;
+    IMMDeviceEnumerator? _enumerator;
     readonly Notifications _notifications;
     readonly VolumeCallback _callback, _inputCallback;
     IAudioEndpointVolume? _volume, _inputVolume;
+    volatile bool _disposed;
+
+    static void Release(object? com)
+    {
+        if (com != null) try { Marshal.ReleaseComObject(com); } catch (Exception) { }
+    }
 
     public float Volume { get; private set; }
     public bool Muted { get; private set; }
@@ -133,14 +139,18 @@ public sealed class AudioService : IDisposable
     /// <summary>Start-up warm-up, any thread: loads the audio stack (an enumerator and the default output, let go).</summary>
     public static void WarmUp()
     {
+        IMMDeviceEnumerator? e = null;
+        IMMDevice? dev = null;
         try
         {
-            var e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-            if (e.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out var dev) == 0 && dev != null) Marshal.ReleaseComObject(dev);
-            Marshal.ReleaseComObject(e);
+            e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+            e.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out dev);
         }
         catch (Exception) { }
+        finally { Release(dev); Release(e); }
     }
+
+    bool _extrasLoaded;
 
     public AudioService(Dispatcher ui)
     {
@@ -150,23 +160,54 @@ public sealed class AudioService : IDisposable
         _inputCallback = new VolumeCallback(this, input: true);
         _notifications = new Notifications(this);
         _enumerator.RegisterEndpointNotificationCallback(_notifications);
-        Bind();
-        BindInput();
+        // Bind only the default output synchronously so the menu bar icon is ready immediately;
+        // full device enumeration and microphone binding (Control Center / Settings) finish on idle or on demand.
+        Bind(readOutputs: false);
+        ui.BeginInvoke(DispatcherPriority.ApplicationIdle, EnsureOutputsAndInput);
+    }
+
+    /// <summary>Populates Outputs, Inputs, and default microphone state if start-up deferred them (idempotent, UI thread).</summary>
+    public void EnsureOutputsAndInput()
+    {
+        if (_disposed || _extrasLoaded) return;
+        _extrasLoaded = true;
+        ReadOutputs();
+        bool notified = false;
+        Action mark = () => notified = true;
+        Changed += mark;
+        try { BindInput(); }
+        finally { Changed -= mark; }
+        if (!notified && !_disposed) Changed?.Invoke();
     }
 
     /// <summary>The default input's volume, followed like the output's (the Sound settings show it).</summary>
     void BindInput()
     {
+        if (_disposed || _enumerator == null) return;
+        IMMDevice? dev = null;
         try
         {
-            if (_inputVolume != null) { _inputVolume.UnregisterControlChangeNotify(_inputCallback); _inputVolume = null; }
-            if (_enumerator.GetDefaultAudioEndpoint(1 /*eCapture*/, 1 /*eMultimedia*/, out var dev) != 0 || dev == null) { InputVolume = 0; Changed?.Invoke(); return; }
-            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0) return;
+            if (_inputVolume != null)
+            {
+                var old = _inputVolume;
+                _inputVolume = null;
+                try { old.UnregisterControlChangeNotify(_inputCallback); } catch (Exception) { }
+                Release(old);
+            }
+            if (_enumerator.GetDefaultAudioEndpoint(1 /*eCapture*/, 1 /*eMultimedia*/, out dev) != 0 || dev == null)
+            {
+                InputVolume = 0;
+                if (!_disposed) Changed?.Invoke();
+                return;
+            }
+            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0 || o == null) return;
+            if (_disposed) { Release(o); return; }
             _inputVolume = (IAudioEndpointVolume)o;
             _inputVolume.RegisterControlChangeNotify(_inputCallback);
             ReadInput(force: true); // another device: told even with the same values
         }
         catch (Exception ex) { Log.Debug("audio: no input: " + ex.Message); }
+        finally { Release(dev); }
     }
 
     /// <summary>The input's volume and mute, told only when they changed (a call's automatic gain reports often).</summary>
@@ -174,7 +215,7 @@ public sealed class AudioService : IDisposable
 
     void ReadInput(bool force)
     {
-        if (_inputVolume == null) return;
+        if (_disposed || _inputVolume == null) return;
         _inputVolume.GetMasterVolumeLevelScalar(out float v);
         _inputVolume.GetMute(out bool m);
         if (!force && v == InputVolume && m == InputMuted) return;
@@ -184,12 +225,13 @@ public sealed class AudioService : IDisposable
 
     public void SetInputVolume(float v)
     {
+        if (_disposed) return;
         v = Math.Clamp(v, 0f, 1f);
         _inputVolume?.SetMasterVolumeLevelScalar(v, ref _context);
         if (v > 0 && InputMuted) _inputVolume?.SetMute(false, ref _context);
     }
 
-    public void SetInputMute(bool m) => _inputVolume?.SetMute(m, ref _context);
+    public void SetInputMute(bool m) { if (!_disposed) _inputVolume?.SetMute(m, ref _context); }
 
     /// <summary>
     /// Sets the balance of a two-channel output: the far side keeps the volume, the near one is lowered (what Windows'
@@ -197,35 +239,48 @@ public sealed class AudioService : IDisposable
     /// </summary>
     public void SetBalance(float b)
     {
-        if (_volume == null || !Stereo) return;
+        if (_disposed || _volume == null || !Stereo) return;
         b = Math.Clamp(b, -1f, 1f);
         _volume.GetMasterVolumeLevelScalar(out float master);
         _volume.SetChannelVolumeLevelScalar(0, b > 0 ? master * (1 - b) : master, ref _context);
         _volume.SetChannelVolumeLevelScalar(1, b < 0 ? master * (1 + b) : master, ref _context);
     }
 
-    void Bind()
+    // Parameterless overload kept for Dispatcher.BeginInvoke(owner.Bind): Delegate.DynamicInvoke does not supply default arguments.
+    void Bind() => Bind(readOutputs: true);
+
+    void Bind(bool readOutputs)
     {
-        ReadOutputs();
+        if (_disposed || _enumerator == null) return;
+        if (readOutputs) ReadOutputs();
+        IMMDevice? dev = null;
         try
         {
-            if (_volume != null) { _volume.UnregisterControlChangeNotify(_callback); _volume = null; }
-            if (_enumerator.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out var dev) != 0 || dev == null)
+            if (_volume != null)
+            {
+                var old = _volume;
+                _volume = null;
+                try { old.UnregisterControlChangeNotify(_callback); } catch (Exception) { }
+                Release(old);
+            }
+            if (_enumerator.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out dev) != 0 || dev == null)
             {
                 DeviceName = "";
                 Headphones = false;
                 DeviceContainer = null;
-                Changed?.Invoke();
+                if (!_disposed) Changed?.Invoke();
                 return;
             }
             DeviceName = FriendlyName(dev);
             (Headphones, DeviceContainer) = Describe(dev);
-            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0) return;
+            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0 || o == null) return;
+            if (_disposed) { Release(o); return; }
             _volume = (IAudioEndpointVolume)o;
             _volume.RegisterControlChangeNotify(_callback);
             Read();
         }
         catch (Exception ex) { Log.Warn("audio endpoint unavailable", ex); }
+        finally { Release(dev); }
     }
 
     /// <summary>The default output is headphones or a headset (the menu bar then shows headphones, as macOS's does).</summary>
@@ -275,14 +330,15 @@ public sealed class AudioService : IDisposable
 
     void OutputsChanged()
     {
+        if (_disposed) return;
         ReadOutputs();
         Changed?.Invoke();
     }
 
     void Read()
     {
+        if (_disposed || _volume == null) return;
         Stats.Inc("audio.read");
-        if (_volume == null) return;
         _volume.GetMasterVolumeLevelScalar(out float v);
         _volume.GetMute(out bool m);
         Volume = v; Muted = m;
@@ -295,15 +351,17 @@ public sealed class AudioService : IDisposable
 
     public void SetVolume(float v)
     {
+        if (_disposed) return;
         v = Math.Clamp(v, 0f, 1f);
         _volume?.SetMasterVolumeLevelScalar(v, ref _context);
         if (v > 0 && Muted) _volume?.SetMute(false, ref _context);
     }
 
-    public void SetMute(bool m) => _volume?.SetMute(m, ref _context);
+    public void SetMute(bool m) { if (!_disposed) _volume?.SetMute(m, ref _context); }
 
     void ReadOutputs()
     {
+        if (_disposed || _enumerator == null) return;
         Outputs = List(_enumerator, 0);
         Inputs = List(_enumerator, 1);
     }
@@ -317,20 +375,28 @@ public sealed class AudioService : IDisposable
     /// <summary>Whether the default output is headphones or a headset, read at once (tests compare the menu bar with it).</summary>
     public static bool DefaultOutputIsHeadphones()
     {
+        IMMDeviceEnumerator? e = null;
+        IMMDevice? dev = null;
         try
         {
-            var e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-            if (e.GetDefaultAudioEndpoint(0, 1, out var dev) != 0 || dev == null) return false;
-            try { return Describe(dev).headphones; }
-            finally { Marshal.ReleaseComObject(dev); Marshal.ReleaseComObject(e); }
+            e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+            if (e.GetDefaultAudioEndpoint(0, 1, out dev) != 0 || dev == null) return false;
+            return Describe(dev).headphones;
         }
         catch (Exception) { return false; }
+        finally { Release(dev); Release(e); }
     }
 
     static IReadOnlyList<AudioOutput> ListNow(int flow)
     {
-        try { return List((IMMDeviceEnumerator)new MMDeviceEnumeratorCo(), flow); }
+        IMMDeviceEnumerator? e = null;
+        try
+        {
+            e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+            return List(e, flow);
+        }
         catch (Exception) { return []; }
+        finally { Release(e); }
     }
 
     /// <summary>The active devices of <paramref name="flow"/> (0 output, 1 input) and which is the default (for multimedia, as the sound settings show it).</summary>
@@ -339,11 +405,17 @@ public sealed class AudioService : IDisposable
         var list = new List<AudioOutput>();
         try
         {
-            string? current = enumerator.GetDefaultAudioEndpoint(flow, 1, out var def) == 0 && def != null && def.GetId(out var id) == 0 ? id : null;
+            string? current = null;
+            if (enumerator.GetDefaultAudioEndpoint(flow, 1, out var def) == 0 && def != null)
+            {
+                try { if (def.GetId(out var id) == 0) current = id; }
+                finally { Release(def); }
+            }
             if (enumerator.EnumAudioEndpoints(flow, 1 /*DEVICE_STATE_ACTIVE*/, out IntPtr p) == 0 && p != IntPtr.Zero)
             {
-                var all = (IMMDeviceCollection)Marshal.GetObjectForIUnknown(p);
-                Marshal.Release(p);
+                IMMDeviceCollection all;
+                try { all = (IMMDeviceCollection)Marshal.GetObjectForIUnknown(p); }
+                finally { Marshal.Release(p); }
                 try
                 {
                     all.GetCount(out uint n);
@@ -355,10 +427,10 @@ public sealed class AudioService : IDisposable
                             if (d.GetId(out var did) != 0) continue;
                             list.Add(new AudioOutput(did, FriendlyName(d), string.Equals(did, current, StringComparison.OrdinalIgnoreCase)));
                         }
-                        finally { Marshal.ReleaseComObject(d); }
+                        finally { Release(d); }
                     }
                 }
-                finally { Marshal.ReleaseComObject(all); }
+                finally { Release(all); }
             }
         }
         catch (Exception ex) { Log.Debug("audio: outputs: " + ex.Message); }
@@ -431,33 +503,43 @@ public sealed class AudioService : IDisposable
 
     static (float, bool)? WithDefault(Func<IAudioEndpointVolume, (float, bool)?> use)
     {
+        IMMDeviceEnumerator? e = null;
+        IMMDevice? dev = null;
+        IAudioEndpointVolume? vol = null;
         try
         {
-            var e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
-            if (e.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out var dev) != 0 || dev == null) return null;
-            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0) return null;
-            return use((IAudioEndpointVolume)o);
+            e = (IMMDeviceEnumerator)new MMDeviceEnumeratorCo();
+            if (e.GetDefaultAudioEndpoint(0 /*eRender*/, 1 /*eMultimedia*/, out dev) != 0 || dev == null) return null;
+            if (dev.Activate(new Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), 23, IntPtr.Zero, out object o) != 0 || o == null) return null;
+            vol = (IAudioEndpointVolume)o;
+            return use(vol);
         }
         catch (Exception) { return null; }
+        finally { Release(vol); Release(dev); Release(e); }
     }
 
     [ComVisible(true)]
     sealed class VolumeCallback(AudioService owner, bool input) : IAudioEndpointVolumeCallback
     {
-        public int OnNotify(IntPtr data) { owner._ui.BeginInvoke(input ? owner.ReadInput : owner.Read); return 0; }
+        public int OnNotify(IntPtr data)
+        {
+            if (!owner._disposed) owner._ui.BeginInvoke(input ? owner.ReadInput : owner.Read);
+            return 0;
+        }
     }
 
     [ComVisible(true)]
     sealed class Notifications(AudioService owner) : IMMNotificationClient
     {
         // Devices plugged in or out (a headset, a monitor's speakers): the list of outputs changes.
-        public int OnDeviceStateChanged(string id, int state) { owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
-        public int OnDeviceAdded(string id) { owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
-        public int OnDeviceRemoved(string id) { owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
+        public int OnDeviceStateChanged(string id, int state) { if (!owner._disposed) owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
+        public int OnDeviceAdded(string id) { if (!owner._disposed) owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
+        public int OnDeviceRemoved(string id) { if (!owner._disposed) owner._ui.BeginInvoke(owner.OutputsChanged); return 0; }
         public int OnDefaultDeviceChanged(int flow, int role, string? id)
         {
+            if (owner._disposed) return 0;
             if (flow == 0 && role == 1) owner._ui.BeginInvoke(owner.Bind);
-            if (flow == 1 && role == 1) owner._ui.BeginInvoke(() => { owner.ReadOutputs(); owner.BindInput(); });
+            if (flow == 1 && role == 1) owner._ui.BeginInvoke(() => { if (owner._disposed) return; owner.ReadOutputs(); owner.BindInput(); });
             return 0;
         }
         public int OnPropertyValueChanged(string id, PROPERTYKEY key) => 0;
@@ -465,8 +547,28 @@ public sealed class AudioService : IDisposable
 
     public void Dispose()
     {
-        try { _volume?.UnregisterControlChangeNotify(_callback); } catch (Exception) { }
-        try { _inputVolume?.UnregisterControlChangeNotify(_inputCallback); } catch (Exception) { }
-        try { _enumerator.UnregisterEndpointNotificationCallback(_notifications); } catch (Exception) { }
+        if (_disposed) return;
+        _disposed = true;
+        if (_volume != null)
+        {
+            var vol = _volume;
+            _volume = null;
+            try { vol.UnregisterControlChangeNotify(_callback); } catch (Exception) { }
+            Release(vol);
+        }
+        if (_inputVolume != null)
+        {
+            var inputVol = _inputVolume;
+            _inputVolume = null;
+            try { inputVol.UnregisterControlChangeNotify(_inputCallback); } catch (Exception) { }
+            Release(inputVol);
+        }
+        if (_enumerator != null)
+        {
+            var enumerator = _enumerator;
+            _enumerator = null;
+            try { enumerator.UnregisterEndpointNotificationCallback(_notifications); } catch (Exception) { }
+            Release(enumerator);
+        }
     }
 }

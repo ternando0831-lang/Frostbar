@@ -48,18 +48,20 @@ public static class GlassBounce
         // let go off it. Where the pointer is counts against the part as it was before the press.
         UIElement? pressed = null;
         bool off = false;
+        int gen = 0;
         e.PreviewMouseLeftButtonDown += (_, a) =>
         {
             if (!animate() || ReduceMotion.Calms("bounce")) return; // reduced motion: the press's light only, no give
             var s = Scale();
             if (!ReferenceEquals(e.RenderTransform, s)) return;
+            gen++;
             held = true;
             off = false;
             // A button holds the mouse itself (and clicks only when let go on it): taken by the text inside it, the
             // button's own capture took it away again and the press sprang back at once.
             pressed = e is ButtonBase ? null : InputOf(a.OriginalSource);
             if (pressed != null && !pressed.CaptureMouse()) pressed = null;
-            Tween.To(s, depth, PressMs, Tween.Out);
+            Tween.To(s, EffectiveDepth(e, depth), PressMs, Tween.Out);
         };
         void Let()
         {
@@ -73,7 +75,7 @@ public static class GlassBounce
             if (pressed == null && !(e is ButtonBase && (held || off)) || scale == null || a.LeftButton != MouseButtonState.Pressed) return;
             bool on = Within(e, a);
             if (!on && held) { Let(); off = true; }
-            else if (on && off) { off = false; held = true; Tween.To(scale, depth, PressMs, Tween.Out); }
+            else if (on && off) { off = false; held = true; Tween.To(scale, EffectiveDepth(e, depth), PressMs, Tween.Out); }
         };
         e.PreviewMouseLeftButtonUp += (_, a) =>
         {
@@ -82,13 +84,21 @@ public static class GlassBounce
             Let();
             // Free once this release has gone its way (a handled preview raises no click to free it after).
             var p = pressed;
+            int myGen = gen;
             pressed = null;
             off = false;
-            if (p != null) e.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () => { if (ReferenceEquals(Mouse.Captured, p)) p.ReleaseMouseCapture(); });
+            if (p != null) e.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, () =>
+            {
+                if (gen == myGen && ReferenceEquals(Mouse.Captured, p)) p.ReleaseMouseCapture();
+            });
         };
         e.MouseLeave += (_, _) => Let(); // not held by a press of its own (the mouse is free)
         e.LostMouseCapture += (_, _) => { Let(); pressed = null; off = false; };
     }
+
+    // Large glass surfaces (notification cards, wide modules > 200 DIP) sink more gently than small tiles.
+    static double EffectiveDepth(FrameworkElement e, double depth) =>
+        depth == Pressed && Math.Max(e.ActualWidth, e.ActualHeight) > 200 ? PressGive.Button : depth;
 
     /// <summary>The element that takes the mouse for a press on <paramref name="source"/> (a run of text: its text block).</summary>
     static UIElement? InputOf(object source)
@@ -138,7 +148,7 @@ public static class GlassBounce
                 e.RenderTransform = s;
             }
             var held = s;
-            Tween.To(held, GetDepth(e), PressMs, Tween.Out, () =>
+            Tween.To(held, EffectiveDepth(e, GetDepth(e)), PressMs, Tween.Out, () =>
             {
                 var t = new System.Windows.Threading.DispatcherTimer { Interval = TimeSpan.FromMilliseconds(Math.Max(0, holdMs - PressMs)) };
                 t.Tick += (_, _) => { t.Stop(); Release(held); };

@@ -26,11 +26,16 @@ internal static class GlassBand
     {
         // A plate's radius is at most half its side; one past any screen's means a radius not cut to a size yet.
         r = Math.Clamp(r, 0, MaxRadius);
-        if (Watched.Add(f)) f.DeviceReplaced += () =>
+        if (Watched.Add(f))
         {
-            foreach (var k in Pictures.Keys.Where(k => k.Item1 == f).ToList()) Pictures.Remove(k);
-            Replaced?.Invoke();
-        };
+            void Drop()
+            {
+                foreach (var k in Pictures.Keys.Where(k => k.Item1 == f).ToList())
+                    if (Pictures.Remove(k, out var b)) SurfaceFactory.Release(b);
+            }
+            f.DeviceReplaced += () => { Drop(); Replaced?.Invoke(); };
+            f.Disposed += () => { Drop(); Watched.Remove(f); };
+        }
         if (!Pictures.TryGetValue((f, r, band), out var picture))
         {
             var sw = System.Diagnostics.Stopwatch.StartNew();

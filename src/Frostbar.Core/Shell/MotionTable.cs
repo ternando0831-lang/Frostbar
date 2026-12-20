@@ -54,8 +54,13 @@ public static class MotionTable
 
     // Appearing and going (Fades): menus open at once and fade out; panels fade in and out; windows zoom in a little.
     public const double MenuOut = 180, PanelIn = 150, PanelOut = 160, WindowIn = 200, WindowOut = 150;
-    /// <summary>macOS 27's glass: a panel of pieces growing out of its item, and going back into it.</summary>
-    public const double MaterializeIn = 380, MaterializeOut = 200;
+    /// <summary>macOS 27's glass: a panel of pieces growing out of its item (<see cref="Materializing.Panel"/>; 380 until 2026-11-20), and going back into it.</summary>
+    public const double MaterializeIn = 250, MaterializeOut = 200;
+    /// <summary>
+    /// The glass's rim lines and glints coming in once its panel has grown: not drawn while it grows (2026-11-20: made
+    /// again at every step for 12 pieces, DWM missed refreshes), over the lens's own overlays' time.
+    /// </summary>
+    public const double RimIn = 150;
     /// <summary>A Dock stack rising from its item; a window shaking its "no".</summary>
     public const double Rise = 200, Shake = 420;
 
@@ -84,6 +89,8 @@ public static class MotionTable
     public const double PressShadeIn = 60, PressShadeOut = 120, BarPressIn = 60, BarPressOut = 120;
     /// <summary>A press's light spilling onto the glass around it (GlassSpill), the share of it rising.</summary>
     public const double Spill = 600, SpillRise = 0.25;
+    /// <summary>The pointer's light on Liquid Glass coming in and going out; a late lens (and its overlays) appearing.</summary>
+    public const double PointLightIn = 150, PointLightOut = 250, LensAppear = 150;
     /// <summary>The Dock's plate lit under an icon as it hops and as it lands (an app starting).</summary>
     public const double Energize = 600;
     /// <summary>A plate's lens gathering as it comes (a menu, its content there at once) and going as it goes; the content's share of the going.</summary>
@@ -109,7 +116,7 @@ public static class MotionTable
     /// waits the first <see cref="IslandContentWait"/> of that, then fades in (the iPhone's: words never squeezed); the
     /// second activity's circle fades in <see cref="IslandContentIn"/>. Not measured on Apple's: seen in its videos.
     /// </summary>
-    public const double IslandMorph = 420, IslandContentIn = 160, IslandContentWait = 0.4;
+    public const double IslandMorph = 420, IslandMorphClose = 320, IslandContentIn = 160, IslandContentWait = 0.4;
 
 
     // The Dock
@@ -121,7 +128,7 @@ public static class MotionTable
 
     // Panels and overlays
     /// <summary>The Control Center growing into a view (and back).</summary>
-    public const double Morph = 380;
+    public const double Morph = 310;
     /// <summary>A song's words and artwork fading out and the next ones in.</summary>
     public const double MediaOut = 90, MediaIn = 160;
     /// <summary>A notification's card going.</summary>
@@ -140,6 +147,32 @@ public static class MotionTable
     /// <summary>Another app's window gliding to its new place (the Window menu's tiling).</summary>
     public const double WindowGlide = 220;
 
+    /// <summary>
+    /// Switching virtual desktops with a macOS Spaces slide (two full screens separated by a black gap, sliding under
+    /// the menu bar and Dock) or a cross-fade when Reduce Motion is on or the desktop order is unknown.
+    /// </summary>
+    public const double SpaceSlide = 340, SpaceFade = 180;
+
+    /// <summary>
+    /// A window poured out of its Dock item (the genie, 2026-11-28) and back into it; and the picture fading off the
+    /// window once the window itself shows. macOS's genie takes about half a second (an estimate from memory, not
+    /// measured).
+    /// </summary>
+    public const double Genie = 500, GenieHandOver = 120;
+
+    /// <summary>
+    /// The genie's way out of the Dock: quick out of the item, settling into the window's shape (quadratic out). On a
+    /// curve gentle at both ends the picture stood still in the item for its first 130 ms, as the pour's first part is
+    /// all inside the item (2026-11-28, genie-film).
+    /// </summary>
+    public static double GenieOut(double t) => t <= 0 ? 0 : t >= 1 ? 1 : 1 - (1 - t) * (1 - t);
+
+    /// <summary>
+    /// The genie's way into the Dock: the sides bend at once (at 0.6 of the mean speed), the pour into the item quickest
+    /// at the end. On a curve gentle at both ends the window stood still for its first 100 ms (2026-11-28, genie-film).
+    /// </summary>
+    public static double GenieIn(double t) => t <= 0 ? 0 : t >= 1 ? 1 : t * (0.6 + 0.4 * t);
+
     // ---- springs (the damping ζ of Spring: past the mark by e^(−πζ/√(1−ζ²)) of the way) -----------------------------
     // macOS 27's movements land on springs (the glass materializing, a press let go): these settled on a cubic ease out
     // until 2026-10-19 (the user's "B16").
@@ -150,8 +183,8 @@ public static class MotionTable
     public const double RiseSpring = 0.7;
     /// <summary>A banner coming in from the screen's edge: about 1.5% past (some 5 DIPs).</summary>
     public const double BannerSpring = 0.8;
-    /// <summary>The Dynamic Island taking a new shape: about 9% past (the iPhone's island visibly overshoots and settles).</summary>
-    public const double IslandSpring = 0.6;
+    /// <summary>The Dynamic Island taking a new shape: about 9% past (the iPhone's island visibly overshoots and settles), and settling tighter as it closes.</summary>
+    public const double IslandSpring = 0.6, IslandSpringClose = 0.80;
 }
 
 /// <summary>

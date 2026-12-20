@@ -43,7 +43,7 @@ public sealed class WindowTracker : IDisposable
     readonly Native.WinEventProc _proc;
     readonly List<IntPtr> _hooks = new();
     readonly DispatcherTimer _settle;
-    readonly Dictionary<IntPtr, (string appId, string name, string? exe, long seenAt)> _known = new();
+    readonly Dictionary<IntPtr, (string appId, string name, string? exe, long seenAt, uint thread)> _known = new();
 
     public IReadOnlyList<TrackedWindow> Windows { get; private set; } = [];
     public event Action? Changed;
@@ -123,11 +123,13 @@ public sealed class WindowTracker : IDisposable
         foreach (var (h, elsewhere) in WindowList.AppWindowsOfAllDesktops())
         {
             seen.Add(h);
-            if (!_known.TryGetValue(h, out var k) || now - k.seenAt < 5000)
+            uint thread = Native.GetWindowThreadProcessId(h, out _);
+            bool same = _known.TryGetValue(h, out var k) && k.thread == thread;
+            if (!same || now - k.seenAt < 5000)
             {
                 string appId = _identity.AppIdForWindow(h);
                 string? exe = Native.ProcessPath(Native.AppOrWindowProcessId(h)); // a packaged app's own exe, not ApplicationFrameHost's
-                k = (appId, _identity.DisplayName(appId, exe), exe, _known.TryGetValue(h, out var old) ? old.seenAt : now);
+                k = (appId, _identity.DisplayName(appId, exe), exe, same ? k.seenAt : now, thread);
                 _known[h] = k;
             }
             list.Add(new TrackedWindow(h, k.appId, k.name, k.exe, Native.IsIconic(h), elsewhere));

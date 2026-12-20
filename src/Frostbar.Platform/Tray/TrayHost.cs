@@ -367,7 +367,7 @@ public sealed class TrayHost : IDisposable
         _area?.TrayIcons.Remove(icon);
         if (onClick) Interlocked.Increment(ref _droppedOnClick);
         else Interlocked.Increment(ref _droppedByCheck);
-        Log.Info($"tray: {Path.GetFileName(icon.Path ?? "?")}'s icon dropped {(onClick ? "at a click" : "by the check")}: its window is gone (the app ended without taking it away)");
+        Log.Info($"tray: {(_ownerOf.TryGetValue(icon.HWnd, out var owner) ? owner.Exe : "?")}'s icon dropped {(onClick ? "at a click" : "by the check")}: its window is gone (the app ended without taking it away)");
         return true;
     }
 
@@ -447,10 +447,11 @@ public sealed class TrayHost : IDisposable
         if (_area == null) return;
         _owners = Owners();
         var items = new List<TrayItem>();
+        foreach (var stale in _ownerOf.Keys.Except(_owners).ToList()) _ownerOf.Remove(stale);
         foreach (var i in _area.TrayIcons)
         {
             if (i.IsHidden || string.IsNullOrEmpty(i.Identifier) || ReplacedByStatusItems.Contains(i.GUID)) continue;
-            string path = i.Path ?? "", exe = Path.GetFileName(path);
+            var (path, exe) = Owner(i.HWnd);
             items.Add(new TrayItem(i.Identifier, Frozen(i.Icon), i.Title ?? "", exe, i.GUID, TrayKeys.Of(i.GUID, exe, i.UID), path));
         }
         if (_firstPublish)
@@ -462,6 +463,33 @@ public sealed class TrayHost : IDisposable
     }
 
     bool _firstPublish = true;
+
+    /// <summary>Tray thread: each icon window's app, as <see cref="Owner"/> read it (kept to the windows icons have now).</summary>
+    readonly Dictionary<IntPtr, (uint Pid, string Path, string Exe)> _ownerOf = [];
+
+    /// <summary>
+    /// Tray thread: the app behind an icon's window, read here and not from ManagedShell's <c>NotifyIcon.Path</c>: when
+    /// ManagedShell cannot open the process it returns whatever its buffer held (2026-11-16: NVIDIA's "NVIDIA 設定" icon,
+    /// whose NVDisplay.Container.exe runs as SYSTEM, was named "○▯慣φ" in the settings; three other characters at
+    /// every call). The full path when the process lets us read it; else no path, and the exe's name from the process
+    /// list (no handle needed), so the icon's settings key is the same at every start.
+    /// </summary>
+    (string Path, string Exe) Owner(IntPtr hwnd)
+    {
+        uint pid = Native.ProcessId(hwnd);
+        if (_ownerOf.TryGetValue(hwnd, out var known) && (known.Pid == pid || pid == 0)) return (known.Path, known.Exe);
+        string path = pid == 0 ? "" : Native.ProcessPath(pid) ?? "";
+        string exe = path.Length > 0 ? Path.GetFileName(path) : ImageName(pid);
+        if (pid != 0) _ownerOf[hwnd] = (pid, path, exe);
+        return (path, exe);
+    }
+
+    static string ImageName(uint pid)
+    {
+        if (pid == 0) return "";
+        try { using var p = System.Diagnostics.Process.GetProcessById((int)pid); return p.ProcessName + ".exe"; }
+        catch (Exception) { return ""; } // gone
+    }
 
     /// <summary>The latest snapshot (UI thread).</summary>
     public IReadOnlyList<TrayItem> Last { get; private set; } = [];
@@ -519,7 +547,7 @@ public sealed class TrayHost : IDisposable
             catch (Exception ex) { Log.Debug("tray: balloon time-out not told: " + ex.Message); }
         };
         timedOut.Start();
-        string exe = b.NotifyIcon?.Path ?? "";
+        string exe = b.NotifyIcon is { } icon ? Owner(icon.HWnd).Path : "";
         // (An unset time, DateTime.MinValue, cannot carry a local offset east of UTC: it would throw.)
         var received = b.Received == default ? DateTimeOffset.Now : new DateTimeOffset(b.Received);
         var item = new TrayBalloon(n, b.Title ?? "", b.Info ?? "", exe, b.NotifyIcon?.Title ?? "", received);

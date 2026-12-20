@@ -124,6 +124,12 @@ public static class ShellStyles
         Paint(app, t);
     }
 
+    /// <summary>Installs the styles into the current Application if deferred at start-up (idempotent, UI thread).</summary>
+    public static void EnsureInstalled(ThemeSnapshot t)
+    {
+        if (Application.Current is { } app && !app.Resources.Contains(typeof(ToolTip))) Install(app, t);
+    }
+
     /// <summary>Cut, Copy, Paste, Select All for <paramref name="field"/> (a password field: Paste and Select All), named and keyed by WPF's commands.</summary>
     static ContextMenu EditMenu(Control field, bool cut)
     {

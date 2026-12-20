@@ -97,3 +97,133 @@ function Invoke-Outside([string]$Script, $Bound, [string]$Family) {
   if ($null -eq $p) { Write-Output 'it finished before its exit code could be read'; return }
   $script:OutsideExitCode = $p.ExitCode
 }
+
+# On Hybrid GPU laptops (Optimus), DXGI redirects the primary display output onto the discrete GPU while GDI still
+# drives the panel on the integrated GPU, causing Desktop Duplication (DuplicateOutput) to fail with
+# DXGI_ERROR_UNSUPPORTED. Setting Windows' per-app power-saving GPU preference binds Frostbar.exe to the display-driving
+# iGPU so the Liquid Glass lens uses DDA + WCA_EXCLUDED_FROM_DDA (visible in screenshots) and lowers battery draw.
+# Only written when a GDI vs DXGI primary adapter PCI mismatch is actually detected (never touches single-GPU or
+# desktop dGPU-direct PCs, and never overwrites an existing user preference).
+function Set-FrostbarGpuPreference([string]$ExePath, [string]$SubKey = 'Software\Microsoft\DirectX\UserGpuPreferences') {
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return }
+  try {
+    $readKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $false)
+    if ($readKey) {
+      try {
+        $existing = $readKey.GetValue($ExePath, $null)
+        if ($null -ne $existing -and -not [string]::IsNullOrEmpty([string]$existing)) { return }
+      } finally { $readKey.Dispose() }
+    }
+    if (-not ('FrostbarHybridGpuProbe' -as [type])) {
+      Add-Type -TypeDefinition @'
+using System;
+using System.Globalization;
+using System.Runtime.InteropServices;
+public static class FrostbarHybridGpuProbe {
+  [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct DISPLAY_DEVICE {
+    public int cb;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString;
+    public int StateFlags;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceID;
+    [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey;
+  }
+  [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplayDevices(string dev, uint idx, ref DISPLAY_DEVICE dd, uint flags);
+  [DllImport("dxgi.dll")] static extern int CreateDXGIFactory1(ref Guid iid, out IntPtr factory);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int EnumFn(IntPtr self, uint idx, out IntPtr item);
+  [UnmanagedFunctionPointer(CallingConvention.StdCall)] delegate int DescFn(IntPtr self, IntPtr buf);
+
+  static uint ParseHex(string src, string key) {
+    if (string.IsNullOrEmpty(src)) return 0;
+    int at = src.IndexOf(key, StringComparison.OrdinalIgnoreCase);
+    uint v;
+    return (at >= 0 && at + key.Length + 4 <= src.Length && uint.TryParse(src.Substring(at + key.Length, 4), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out v)) ? v : 0;
+  }
+
+  public static bool NeedsPowerSaving() {
+    Guid iid = new Guid("770aae78-f26f-4dba-a829-253c83d1b387");
+    IntPtr factory;
+    if (CreateDXGIFactory1(ref iid, out factory) < 0) return false;
+    IntPtr primaryMon = MonitorFromPoint(new POINT(), 1);
+    IntPtr adBuf = Marshal.AllocHGlobal(304);
+    IntPtr outBuf = Marshal.AllocHGlobal(96);
+    try {
+      IntPtr fVtbl = Marshal.ReadIntPtr(factory);
+      EnumFn enumAdapters = (EnumFn)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(fVtbl, 7 * IntPtr.Size), typeof(EnumFn));
+      for (uint a = 0; ; a++) {
+        IntPtr adapter;
+        if (enumAdapters(factory, a, out adapter) < 0) break;
+        try {
+          IntPtr aVtbl = Marshal.ReadIntPtr(adapter);
+          EnumFn enumOutputs = (EnumFn)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(aVtbl, 7 * IntPtr.Size), typeof(EnumFn));
+          DescFn getADesc = (DescFn)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(aVtbl, 8 * IntPtr.Size), typeof(DescFn));
+          uint dxgiVen = 0, dxgiDev = 0;
+          if (getADesc(adapter, adBuf) >= 0) {
+            dxgiVen = (uint)Marshal.ReadInt32(adBuf, 256);
+            dxgiDev = (uint)Marshal.ReadInt32(adBuf, 260);
+          }
+          for (uint o = 0; ; o++) {
+            IntPtr output;
+            if (enumOutputs(adapter, o, out output) < 0) break;
+            try {
+              IntPtr oVtbl = Marshal.ReadIntPtr(output);
+              DescFn getODesc = (DescFn)Marshal.GetDelegateForFunctionPointer(Marshal.ReadIntPtr(oVtbl, 7 * IntPtr.Size), typeof(DescFn));
+              if (getODesc(output, outBuf) < 0) continue;
+              if (Marshal.ReadIntPtr(outBuf, 88) != primaryMon) continue;
+              string devName = Marshal.PtrToStringUni(outBuf);
+              var dd = new DISPLAY_DEVICE { cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE)) };
+              for (uint i = 0; EnumDisplayDevices(null, i, ref dd, 0); i++, dd.cb = Marshal.SizeOf(typeof(DISPLAY_DEVICE))) {
+                if (!string.Equals(dd.DeviceName, devName, StringComparison.OrdinalIgnoreCase)) continue;
+                uint gdiVen = ParseHex(dd.DeviceID, "VEN_");
+                uint gdiDev = ParseHex(dd.DeviceID, "DEV_");
+                return gdiVen != 0 && dxgiVen != 0 && (gdiVen != dxgiVen || gdiDev != dxgiDev);
+              }
+              return false;
+            } finally { Marshal.Release(output); }
+          }
+        } finally { Marshal.Release(adapter); }
+      }
+      return false;
+    } finally {
+      Marshal.FreeHGlobal(outBuf);
+      Marshal.FreeHGlobal(adBuf);
+      Marshal.Release(factory);
+    }
+  }
+}
+'@
+    }
+    if ([FrostbarHybridGpuProbe]::NeedsPowerSaving()) {
+      # RegistryKey.CreateSubKey opens existing keys without clearing them (unlike New-Item -Force on HKCU: in PS 5.1).
+      $writeKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey)
+      if ($writeKey) {
+        try {
+          $writeKey.SetValue($ExePath, 'GpuPreference=1;', [Microsoft.Win32.RegistryValueKind]::String)
+          Write-Output ('gpu preference: power-saving iGPU set for ' + $ExePath + ' (hybrid GPU detected)')
+        } finally { $writeKey.Dispose() }
+      }
+    }
+  } catch {
+    Write-Warning ('could not check/set GPU preference: ' + $_.Exception.Message)
+  }
+}
+
+function Remove-FrostbarGpuPreference([string]$ExePath, [string]$SubKey = 'Software\Microsoft\DirectX\UserGpuPreferences') {
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return }
+  try {
+    $writeKey = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($SubKey, $true)
+    if (-not $writeKey) { return }
+    try {
+      $existing = $writeKey.GetValue($ExePath, $null)
+      if ([string]$existing -eq 'GpuPreference=1;') {
+        $writeKey.DeleteValue($ExePath, $false)
+        Write-Output 'gpu preference removed'
+      }
+    } finally { $writeKey.Dispose() }
+  } catch {
+    Write-Warning ('could not remove GPU preference: ' + $_.Exception.Message)
+  }
+}

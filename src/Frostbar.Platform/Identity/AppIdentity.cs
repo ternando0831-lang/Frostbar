@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using Frostbar.Core.Dock;
 using Frostbar.Platform.Infrastructure;
 using Frostbar.Platform.Interop;
 
@@ -51,11 +52,11 @@ public sealed class AppIdentity : IDisposable
             IntPtr s = IntPtr.Zero;
             if (forWindow(r, hwnd, &s, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero) == 0 && s != IntPtr.Zero)
             {
-                try { var id = Marshal.PtrToStringUni(s); if (!string.IsNullOrEmpty(id)) return id; }
+                try { var id = Marshal.PtrToStringUni(s); if (!string.IsNullOrEmpty(id)) return AppIds.NormalizeAppId(id); }
                 finally { ShellApi.CoTaskMemFree(s); }
             }
         }
-        return Fallback(hwnd);
+        return AppIds.NormalizeAppId(Fallback(hwnd));
     }
 
     public unsafe string? AppIdForShortcut(string lnkPath)
@@ -70,7 +71,7 @@ public sealed class AppIdentity : IDisposable
             var forShortcut = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)vt[3];
             IntPtr s = IntPtr.Zero;
             if (forShortcut(r, psi, &s) != 0 || s == IntPtr.Zero) return null;
-            try { return Marshal.PtrToStringUni(s); } finally { ShellApi.CoTaskMemFree(s); }
+            try { var id = Marshal.PtrToStringUni(s); return string.IsNullOrEmpty(id) ? id : AppIds.NormalizeAppId(id); } finally { ShellApi.CoTaskMemFree(s); }
         }
         finally { Marshal.Release(psi); Marshal.ReleaseComObject(item); }
     }

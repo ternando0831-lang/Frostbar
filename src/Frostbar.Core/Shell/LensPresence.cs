@@ -19,10 +19,10 @@ public static class LensPresence
         share <= 0 ? 0 : 1 - MotionTable.Smooth(Math.Min(1, t / share));
 
     /// <summary>
-    /// A panel of pieces growing out of its menu bar item (the Control Center, the Notification Center): its glass ahead
-    /// of its content, as its plate's fade was (Fades: full by 1 / 2.6 of the way).
+    /// A panel of pieces growing out of its menu bar item (the Control Center, the Notification Center:
+    /// <see cref="Materializing.Panel"/>): its glass ahead of its content, as its plate's fade was.
     /// </summary>
-    public static double Materialize(double t) => MotionTable.Out(Math.Min(1, t * 2.6));
+    public static double Materialize(double t) => Materializing.Panel.Presence(t);
 
     /// <summary>Going back into its item: the glass after the content (as its plate faded: from 0.3 of the way, on a square).</summary>
     public static double Dematerialize(double t)

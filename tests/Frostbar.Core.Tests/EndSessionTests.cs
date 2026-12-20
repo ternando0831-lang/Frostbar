@@ -47,6 +47,25 @@ public sealed class EndSessionTests
         Assert.Equal("not seen", EndSession.Describe(null));
     }
 
+    [Theory]
+    [InlineData(EndSession.Logoff, null, false)]
+    [InlineData(EndSession.Logoff, EndSession.Logoff, true)]
+    [InlineData(EndSession.CloseApp, EndSession.CloseApp, false)]
+    [InlineData(0u, 0u, true)]
+    public void Cancelled_end_session_keeps_the_shell_running(uint endFlags, uint? queryFlags, bool shuttingDown) =>
+        Assert.Equal(EndSessionAction.Stay, EndSession.DecideOnEnd(ending: false, endFlags, queryFlags, shuttingDown));
+
+    [Fact]
+    public void Confirmed_end_session_uses_end_flags_or_falls_back_to_query_flags()
+    {
+        Assert.Equal(EndSessionAction.SessionEnd, EndSession.DecideOnEnd(ending: true, endFlags: 0u, queryFlags: EndSession.Logoff, shuttingDown: false));
+        Assert.Equal(EndSessionAction.CloseApp, EndSession.DecideOnEnd(ending: true, endFlags: 0u, queryFlags: EndSession.CloseApp, shuttingDown: true));
+        Assert.Equal(EndSessionAction.CloseApp, EndSession.DecideOnEnd(ending: true, endFlags: EndSession.CloseApp, queryFlags: EndSession.Logoff, shuttingDown: false));
+        Assert.Equal(EndSessionAction.SessionEnd, EndSession.DecideOnEnd(ending: true, endFlags: EndSession.Logoff, queryFlags: null, shuttingDown: false));
+        Assert.Equal(EndSessionAction.CloseApp, EndSession.DecideOnEnd(ending: true, endFlags: 0u, queryFlags: 0u, shuttingDown: false));
+        Assert.Equal(EndSessionAction.SessionEnd, EndSession.DecideOnEnd(ending: true, endFlags: 0u, queryFlags: 0u, shuttingDown: true));
+    }
+
     static ShellState Gone(bool clean, string? endedBy = null) => new() { CleanExit = clean, EndedBy = endedBy };
 
     [Fact]

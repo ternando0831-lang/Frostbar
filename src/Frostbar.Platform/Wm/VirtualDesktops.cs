@@ -30,6 +30,7 @@ public static class VirtualDesktops
     class VirtualDesktopManager { }
 
     const string Key = @"Software\Microsoft\Windows\CurrentVersion\Explorer\VirtualDesktops";
+    const string ParentKey = @"Software\Microsoft\Windows\CurrentVersion\Explorer";
 
     [ThreadStatic] static IVirtualDesktopManager? _manager;
     [ThreadStatic] static long _retryAt;
@@ -54,24 +55,135 @@ public static class VirtualDesktops
     public static Presence PresenceOf(IntPtr h)
     {
         int cloaked = Native.CloakedFlags(h);
-        if (cloaked == 0) return Presence.Here;
-        if ((cloaked & WindowPresence.CloakedShell) == 0) return Presence.Hidden;
+        if (cloaked == 0 && !Native.IsIconic(h)) return Presence.Here;
+        if (cloaked != 0 && (cloaked & WindowPresence.CloakedShell) == 0) return Presence.Hidden;
         for (int attempt = 0; attempt < 2; attempt++)
         {
-            if (Manager() is not { } m) return Presence.Hidden; // no desktop manager (Explorer is not running): as before
+            if (Manager() is not { } m) return cloaked == 0 ? Presence.Here : Presence.Hidden; // no desktop manager (Explorer is not running)
             int hrOn = m.IsWindowOnCurrentVirtualDesktop(h, out int on);
             int hrId = m.GetWindowDesktopId(h, out var id);
             if (Gone(hrOn) || Gone(hrId)) { _manager = null; continue; }
             return WindowPresence.Of(cloaked, hrOn >= 0 ? on != 0 : null, hrId >= 0 ? id : null);
         }
-        return Presence.Hidden;
+        return cloaked == 0 ? Presence.Here : Presence.Hidden;
     }
 
-    /// <summary>The desktop of a window the shell cloaked on another desktop, or null (here, not counted, or not known).</summary>
+    /// <summary>Whether <paramref name="h"/> is a live, visible, non-minimized window on this virtual desktop (safe to restore focus to without switching desktops).</summary>
+    public static bool CanRestoreFocus(IntPtr h) =>
+        h != IntPtr.Zero && WindowPresence.CanRestoreFocus(Native.IsWindow(h), Native.IsWindowVisible(h), Native.IsIconic(h), PresenceOf(h));
+
+    /// <summary>The desktop of a window on another virtual desktop, or null (here, not counted, or not known).</summary>
     public static Guid? DesktopOf(IntPtr h)
     {
-        if (PresenceOf(h) != Presence.Elsewhere || Manager() is not { } m) return null;
-        return m.GetWindowDesktopId(h, out var id) >= 0 && id != Guid.Empty ? id : null;
+        int cloaked = Native.CloakedFlags(h);
+        if (cloaked == 0 && !Native.IsIconic(h)) return null;
+        if (cloaked != 0 && (cloaked & WindowPresence.CloakedShell) == 0) return null;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (Manager() is not { } m) return null;
+            int hrOn = m.IsWindowOnCurrentVirtualDesktop(h, out int on);
+            int hrId = m.GetWindowDesktopId(h, out var id);
+            if (Gone(hrOn) || Gone(hrId)) { _manager = null; continue; }
+            return WindowPresence.Of(cloaked, hrOn >= 0 ? on != 0 : null, hrId >= 0 ? id : null) == Presence.Elsewhere ? id : null;
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Moves one of this process's own windows to the current virtual desktop when it currently sits on another one
+    /// (the public IVirtualDesktopManager allows moving windows owned by the calling process).
+    /// </summary>
+    public static bool MoveOwnWindowToCurrent(IntPtr h)
+    {
+        if (h == IntPtr.Zero || !Native.IsWindow(h)) return false;
+        Guid current = Current();
+        if (current == Guid.Empty) return false;
+        for (int attempt = 0; attempt < 2; attempt++)
+        {
+            if (Manager() is not { } m) return false;
+            int hrOn = m.IsWindowOnCurrentVirtualDesktop(h, out int on);
+            if (Gone(hrOn)) { _manager = null; continue; }
+            if (hrOn >= 0 && on != 0) return false;
+            Guid target = current;
+            int hrMove = m.MoveWindowToDesktop(h, ref target);
+            if (Gone(hrMove)) { _manager = null; continue; }
+            if (hrMove < 0) Log.Debug($"virtual desktops: MoveWindowToDesktop 0x{h:X} failed (0x{hrMove:X8})");
+            return hrMove >= 0;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// Watches Explorer's VirtualDesktops registry key and invokes <paramref name="changed"/> strictly in order
+    /// whenever <see cref="Current"/> transitions to a different non-empty desktop id. <paramref name="changed"/> must
+    /// be non-blocking (e.g. Dispatcher.BeginInvoke). If the VirtualDesktops key does not exist yet on a fresh profile,
+    /// watches Explorer's parent key until it appears and then upgrades to watching VirtualDesktops directly.
+    /// </summary>
+    public static IDisposable? WatchCurrent(Action<Guid> changed) => DesktopRegistryWatcher.Open(changed);
+
+    sealed class DesktopRegistryWatcher : IDisposable
+    {
+        readonly object _gate = new();
+        readonly DesktopChangeTracker _tracker;
+        RegistryWatcher? _watcher;
+        bool _watchingParent;
+        bool _disposed;
+
+        DesktopRegistryWatcher(Action<Guid> changed)
+        {
+            _tracker = new DesktopChangeTracker(Current, changed);
+            _watcher = RegistryWatcher.Open(Key, OnKeyChanged);
+            if (_watcher == null)
+            {
+                _watchingParent = true;
+                _watcher = RegistryWatcher.Open(ParentKey, OnParentChanged);
+            }
+        }
+
+        public static DesktopRegistryWatcher? Open(Action<Guid> changed)
+        {
+            var w = new DesktopRegistryWatcher(changed);
+            if (w._watcher != null) return w;
+            w.Dispose();
+            return null;
+        }
+
+        void OnKeyChanged()
+        {
+            if (Volatile.Read(ref _disposed)) return;
+            _tracker.Poll();
+        }
+
+        void OnParentChanged()
+        {
+            RegistryWatcher? old = null;
+            lock (_gate)
+            {
+                if (_disposed || !_watchingParent) return;
+                if (RegistryWatcher.Open(Key, OnKeyChanged) is { } direct)
+                {
+                    old = _watcher;
+                    _watcher = direct;
+                    _watchingParent = false;
+                }
+            }
+            // Dispose the replaced parent watcher off its own wait callback so RegistryWatcher.Dispose does not wait on itself.
+            if (old != null) Task.Run(old.Dispose);
+            if (!Volatile.Read(ref _disposed)) _tracker.Poll();
+        }
+
+        public void Dispose()
+        {
+            RegistryWatcher? old;
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                old = _watcher;
+                _watcher = null;
+            }
+            old?.Dispose();
+        }
     }
 
     /// <summary>The current desktop as Explorer writes it to the registry, at once on a switch (Guid.Empty: none written).</summary>

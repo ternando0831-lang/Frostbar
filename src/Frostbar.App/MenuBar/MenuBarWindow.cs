@@ -56,7 +56,7 @@ public sealed class MenuBarWindow : Window
     public IntPtr BackdropHandle => _backdrop?.BackdropHandle ?? IntPtr.Zero;
 
     /// <summary>Fades in (a full-screen app's menu bar coming down: <see cref="MenuBarPeek"/>); at once for 0.</summary>
-    public void FadeIn(double ms) { Fades.Reset(this, _backdrop); Fades.FadeIn(this, _backdrop, ms); }
+    public void FadeIn(double ms) { if (ms <= 0) Fades.Reset(this, _backdrop); else Fades.FadeIn(this, _backdrop, ms); }
 
     /// <summary>Fades out, then <paramref name="done"/>.</summary>
     public void FadeOut(double ms, Action done) => Fades.FadeOut(this, _backdrop, ms, done);
@@ -100,7 +100,7 @@ public sealed class MenuBarWindow : Window
         Language = XmlLanguage.GetLanguage("ja-JP"); // Japanese app names render with Japanese glyphs
 
         _logo = Item(Themed(Glyphs.Fill(Glyphs.Logo, 14, Brushes.White)), new Thickness(12, 0, 12, 0));
-        _logo.MouseLeftButtonDown += (_, e) => { e.Handled = true; LastInputTime = e.Timestamp; PressItem(_logo, e); TitlePressed?.Invoke(-1); };
+        _logo.MouseLeftButtonDown += (_, e) => { e.Handled = true; LastInputTime = e.Timestamp; PressItem(_logo, e); TitlePressed?.Invoke(-1); ShowPlate(); };
         _logo.MouseEnter += (_, e) => { LastInputTime = e.Timestamp; TitleEntered?.Invoke(-1); };
         _left.Children.Add(_logo);
 
@@ -146,7 +146,7 @@ public sealed class MenuBarWindow : Window
             });
         };
         MouseDown += (_, e) => { if (!e.Handled) BackgroundPressed?.Invoke(); };
-        _right.SizeChanged += (_, _) => { TrayMoved?.Invoke(); RequestFit(); }; // the clock, the battery's text…
+        _right.SizeChanged += (_, _) => { TrayMoved?.Invoke(); RequestFit(); if (_plates?.Shown == true) ShowPlate(); }; // the clock, the battery's text…
         SizeChanged += (_, _) => RequestFit();
         _tick.Tick += (_, _) => UpdateClock();
         UpdateClock();
@@ -162,7 +162,7 @@ public sealed class MenuBarWindow : Window
 
     Border Item(UIElement content, Thickness padding) => new()
     {
-        Child = content, Padding = padding, CornerRadius = new CornerRadius(4), Margin = new Thickness(1, 3, 1, 3),
+        Child = content, Padding = padding, CornerRadius = new CornerRadius(6), Margin = new Thickness(1, 2, 1, 2),
         Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Stretch,
     };
 
@@ -177,6 +177,7 @@ public sealed class MenuBarWindow : Window
             LastInputTime = e.Timestamp;
             PressItem(b, e);
             StatusClicked?.Invoke(key, ScreenRect(b));
+            ShowPlate();
         };
         _status[key] = b;
         return b;
@@ -402,7 +403,7 @@ public sealed class MenuBarWindow : Window
             var tb = new TextBlock { Text = titles[i], VerticalAlignment = VerticalAlignment.Center, Foreground = _text, FontWeight = i == 0 ? FontWeights.SemiBold : FontWeights.Normal };
             var b = Item(tb, new Thickness(8, 0, 8, 0));
             AutomationProperties.SetName(b, titles[i]);
-            b.MouseLeftButtonDown += (_, e) => { e.Handled = true; LastInputTime = e.Timestamp; PressItem(b, e); TitlePressed?.Invoke(index); };
+            b.MouseLeftButtonDown += (_, e) => { e.Handled = true; LastInputTime = e.Timestamp; PressItem(b, e); TitlePressed?.Invoke(index); ShowPlate(); };
             b.MouseEnter += (_, e) => { LastInputTime = e.Timestamp; TitleEntered?.Invoke(index); };
             _titles.Add(b);
             _left.Children.Add(b);
@@ -693,9 +694,10 @@ public sealed class MenuBarWindow : Window
         foreach (var (key, b) in _trayItems) b.Visibility = shown.Contains(key) ? Visibility.Visible : Visibility.Collapsed;
         _more.Visibility = layout.OverflowButton ? Visibility.Visible : Visibility.Collapsed;
         for (int i = 0; i < _titles.Count; i++) _titles[i].Visibility = i < layout.Titles ? Visibility.Visible : Visibility.Collapsed;
+        if (_plates?.Shown == true) ShowPlate();
         if (!changed) return;
         Stats.Inc("bar.fit");
-        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => TrayMoved?.Invoke());
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => { TrayMoved?.Invoke(); if (_plates?.Shown == true) ShowPlate(); });
     }
 
     static double Natural(UIElement el)

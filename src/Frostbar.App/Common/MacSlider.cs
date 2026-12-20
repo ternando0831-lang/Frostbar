@@ -23,6 +23,7 @@ public sealed class MacSlider : FrameworkElement, Inks.ITinted
     }
 
     const double Knob = 10; // radius
+    static readonly Pen KnobRim = FrozenPen(new SolidColorBrush(Color.FromArgb(0x22, 0, 0, 0)), 0.5);
     readonly Brush _track, _fill, _knob, _shadow, _focus;
     double _value;
     bool _dragging;
@@ -40,6 +41,7 @@ public sealed class MacSlider : FrameworkElement, Inks.ITinted
         Maximum = Math.Max(min, max);
         Step = step;
         _value = Snap(value);
+        Drawn = _value;
         var accent = Color.FromRgb(t.Accent.R, t.Accent.G, t.Accent.B);
         _track = Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x26, 0, 0, 0)));
         _fill = Frozen(new SolidColorBrush(accent));
@@ -51,9 +53,11 @@ public sealed class MacSlider : FrameworkElement, Inks.ITinted
         Focusable = true;
         FocusVisualStyle = null;
         Cursor = Cursors.Arrow;
+        Unloaded += (_, _) => { _dragging = false; Hold(false); };
     }
 
     static Brush Frozen(Brush b) { b.Freeze(); return b; }
+    static Pen FrozenPen(Brush b, double w) { b.Freeze(); var p = new Pen(b, w); p.Freeze(); return p; }
 
     /// <summary>Set from outside: moves the knob without raising events (ignored while the pointer holds it).</summary>
     public double Value
@@ -146,7 +150,7 @@ public sealed class MacSlider : FrameworkElement, Inks.ITinted
         {
             dc.PushOpacity(1 - p);
             dc.DrawEllipse(_shadow, null, new Point(x, cy + 0.8), Knob, Knob);
-            dc.DrawEllipse(_knob, null, new Point(x, cy), Knob - 0.5, Knob - 0.5);
+            dc.DrawEllipse(_knob, KnobRim, new Point(x, cy), Knob - 0.5, Knob - 0.5);
             dc.Pop();
         }
         GlassKnob.Draw(dc, GlassKnob.Along(GlassKnob.Round(new Point(x, cy), Knob - 0.5, p), GlassKnob.StretchOf(this) * p), p, Track);
@@ -183,7 +187,7 @@ public sealed class MacSlider : FrameworkElement, Inks.ITinted
         InvalidateVisual();
         _dragging = CaptureMouse();
         GlassKnob.DragEnds(this); // a new drag: no speed yet
-        Hold(true);
+        if (_dragging) Hold(true);
         Move(ValueAt(e.GetPosition(this).X));
         e.Handled = true;
     }

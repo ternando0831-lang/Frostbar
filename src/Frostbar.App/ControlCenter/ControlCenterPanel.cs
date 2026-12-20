@@ -41,7 +41,7 @@ public sealed class ControlCenterPanel : PanelPopup
     readonly Action _close;
     readonly Brush _circleOff, _accent;
     readonly Border _displayModule;
-    bool _hasMedia;
+    bool _hasMedia, _closed;
     readonly Toggle _wifi, _bluetooth, _dark;
     readonly Border _focusCircle;
     /// <summary>The Focus tile (diagnostics: the specs click it).</summary>
@@ -137,7 +137,7 @@ public sealed class ControlCenterPanel : PanelPopup
         outputPicture.LayoutTransform = new ScaleTransform(0.8, 0.8);
         output.Child = outputPicture;
         output.ToolTip = s["cc.output"];
-        output.MouseLeftButtonUp += (_, e) => { e.Handled = true; ShowView(new SoundView(Kit(), _sv.Audio, _close, ShowMain), output); };
+        OnClick(output, () => ShowView(new SoundView(Kit(), _sv.Audio, _close, ShowMain), output));
         KeyNav.SetRun(output, () => ShowView(new SoundView(Kit(), _sv.Audio, _close, ShowMain), output)); // D2
         OutputLink = output;
         var loud = new Grid { Width = 17, Height = 17 };
@@ -220,7 +220,11 @@ public sealed class ControlCenterPanel : PanelPopup
     }
 
     /// <summary>The Focus tile lights up while Do Not Disturb or a focus session is on (read when shown: Windows tells no one).</summary>
-    void ShowFocus() => Paint(_focusCircle, _sv.Focus.DoNotDisturb() == true || _sv.Focus.SessionActive());
+    void ShowFocus()
+    {
+        if (_closed) return;
+        Paint(_focusCircle, _sv.Focus.DoNotDisturb() == true || _sv.Focus.SessionActive());
+    }
 
     static T Freeze<T>(T f) where T : Freezable { f.Freeze(); return f; }
 
@@ -354,6 +358,7 @@ public sealed class ControlCenterPanel : PanelPopup
     double _shape, _legFrom, _legTo;
     /// <summary>Reduced motion (accessibility): this leg crossfades under the view's glass instead of growing.</summary>
     bool _morphCalm;
+    readonly HashSet<FrameworkElement> _morphOwnScale = new();
 
     /// <summary>A morph under way (diagnostics).</summary>
     public bool Morphing => _morphing;
@@ -419,9 +424,15 @@ public sealed class ControlCenterPanel : PanelPopup
         _morphGlass.Margin = new Thickness(r.X, r.Y, 0, 0);
         _morphGlass.Width = r.Width;
         _morphGlass.Height = r.Height;
-        // The others go as the glass grows past them, the part's own content first; the view's comes in as it fills.
+        // The others go as the glass grows past them (receding subtly 1.0 → 0.96 for depth), the part's own content first; the view's comes in as it fills.
         double others = 1 - Clamp01(s * 1.6), own = 1 - Clamp01(s * 2.5);
-        foreach (var (e, _) in _modules) e.Opacity = ReferenceEquals(e, _morphFrom) ? own : others;
+        double otherScale = 1 - 0.04 * (1 - others);
+        foreach (var (e, _) in _modules)
+        {
+            bool isFrom = ReferenceEquals(e, _morphFrom);
+            e.Opacity = isFrom ? own : others;
+            if (!isFrom) SetMorphScale(e, otherScale);
+        }
         if (!_modules.Any(m => ReferenceEquals(m.e, _morphFrom))) _morphFrom.Opacity = own; // a part inside a module (the output)
         if (_viewFrame?.Child is UIElement view) view.Opacity = Clamp01((s - 0.45) / 0.4);
         // The view shows only inside the glass growing round it: its rows stood out below the glass on their way
@@ -453,13 +464,32 @@ public sealed class ControlCenterPanel : PanelPopup
     /// <summary>The growing glass's corners: the part's to the view's as it goes, never more than half its height.</summary>
     double MorphRadius(Rect r) => Math.Max(0, Math.Min(_morphRadius + (GlassShape.LargePanel - _morphRadius) * (_morphCalm ? 1 : Clamp01(_shape)), Math.Min(r.Width, r.Height) / 2));
 
+    void SetMorphScale(FrameworkElement e, double scale)
+    {
+        if (e.RenderTransform is not ScaleTransform { IsFrozen: false } st)
+        {
+            st = new ScaleTransform(1, 1);
+            e.RenderTransformOrigin = new Point(0.5, 0.5);
+            e.RenderTransform = st;
+            _morphOwnScale.Add(e);
+        }
+        st.ScaleX = st.ScaleY = scale;
+    }
+
     void EndMorph(bool toView)
     {
         if (!_morphing) return;
         Tween.Stop(this, MorphProperty);
         _morphing = false;
         if (_morphGlass != null) { _stage.Children.Remove(_morphGlass); _morphGlass = null; }
-        foreach (var (e, _) in _modules) e.Opacity = 1;
+        foreach (var (e, _) in _modules)
+        {
+            e.Opacity = 1;
+            if (_morphOwnScale.Remove(e)) e.RenderTransform = Transform.Identity;
+            else if (e.RenderTransform is ScaleTransform { IsFrozen: false } st && !Tween.Moving(st, ScaleTransform.ScaleXProperty))
+                st.ScaleX = st.ScaleY = 1;
+        }
+        _morphOwnScale.Clear();
         if (_morphFrom != null) _morphFrom.Opacity = 1;
         if (_viewFrame?.Child is UIElement view) view.Opacity = 1;
         if (_viewFrame != null) _viewFrame.Clip = null;
@@ -469,7 +499,7 @@ public sealed class ControlCenterPanel : PanelPopup
             _stage.Children.Remove(_viewFrame);
             _viewFrame = null;
         }
-        PlacePieces();
+        if (!_closed) PlacePieces();
     }
 
     // ---- macOS 27's controls: each its own piece of glass (the window draws only what is on it) -----------------------
@@ -511,6 +541,21 @@ public sealed class ControlCenterPanel : PanelPopup
         return picture;
     }
 
+    /// <summary>A click on <paramref name="target"/>: only fires if pressed and released on the same element.</summary>
+    static void OnClick(UIElement target, Action click)
+    {
+        bool pressed = false;
+        target.MouseLeftButtonDown += (_, _) => pressed = true;
+        target.MouseLeave += (_, _) => pressed = false;
+        target.MouseLeftButtonUp += (_, e) =>
+        {
+            if (!pressed) return;
+            pressed = false;
+            e.Handled = true;
+            click();
+        };
+    }
+
     /// <summary>
     /// A capsule two cells wide: a 40-DIP circle that switches (white with the accent's glyph when on), the title and a
     /// line under it that open the view (Wi-Fi).
@@ -518,7 +563,7 @@ public sealed class ControlCenterPanel : PanelPopup
     Toggle CapsuleToggle((Geometry g, bool stroke)[] glyph, string title, Action toggle, Action open, out Border capsule)
     {
         var circle = new Border { Width = 40, Height = 40, CornerRadius = new CornerRadius(20), Background = _circleOff, Child = Picture(glyph, 17), Margin = new Thickness(10, 0, 10, 0) };
-        circle.MouseLeftButtonUp += (_, e) => { toggle(); e.Handled = true; };
+        OnClick(circle, toggle);
         KeyNav.SetRun(circle, toggle); // D2
         // Two lines at most, broken between words only (a long network name is cut on its line: it broke inside it), then
         // cut (some 60 DIPs across: "Not Connected" was cut on one line: C6).
@@ -527,7 +572,7 @@ public sealed class ControlCenterPanel : PanelPopup
         var words = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Background = Brushes.Transparent, Margin = new Thickness(0, 0, 12, 0) };
         words.Children.Add(new TextBlock { Text = title, FontWeight = FontWeights.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis });
         words.Children.Add(subtitle);
-        words.MouseLeftButtonUp += (_, _) => open();
+        OnClick(words, open);
         KeyNav.SetRun(words, open); // D2: the words open the view
         System.Windows.Automation.AutomationProperties.SetName(circle, title); // D4
         System.Windows.Automation.AutomationProperties.SetName(words, title);
@@ -563,7 +608,7 @@ public sealed class ControlCenterPanel : PanelPopup
         circle.Width = circle.Height = Cell;
         circle.Background = new SolidColorBrush(Clear);
         circle.Tag = false;
-        circle.MouseLeftButtonUp += (_, e) => { toggle(); e.Handled = true; };
+        OnClick(circle, toggle);
         KeyNav.SetRun(circle, toggle); // D2
         circle.ToolTip = title;
         System.Windows.Automation.AutomationProperties.SetName(circle, title); // D4
@@ -578,7 +623,7 @@ public sealed class ControlCenterPanel : PanelPopup
         var circle = Module(Picture([(glyph, stroke)], 20), Cell / 2);
         circle.Width = circle.Height = Cell;
         circle.ToolTip = title;
-        circle.MouseLeftButtonUp += (_, e) => { e.Handled = true; click(); };
+        OnClick(circle, click);
         KeyNav.SetRun(circle, click); // D2
         System.Windows.Automation.AutomationProperties.SetName(circle, title); // D4
         Bouncy(circle);
@@ -644,7 +689,7 @@ public sealed class ControlCenterPanel : PanelPopup
         SetGlyph(b, glyph, tag);
         b.MouseEnter += (_, _) => b.Background = _circleOff;
         b.MouseLeave += (_, _) => b.Background = Brushes.Transparent;
-        b.MouseLeftButtonUp += (_, e) => { if (b.Opacity > 0.5) click(); e.Handled = true; };
+        OnClick(b, () => { if (b.Opacity > 0.5) click(); });
         KeyNav.SetRun(b, () => { if (b.Opacity > 0.5) click(); }); // D2
         return b;
     }
@@ -774,10 +819,10 @@ public sealed class ControlCenterPanel : PanelPopup
     void Switch(RadioKind kind)
     {
         // No such adapter: nothing to switch (its circle lit, then went off again when the service said no).
-        if (!(kind == RadioKind.WiFi ? _sv.Radios.HasWifi : _sv.Radios.HasBluetooth)) return;
+        if (_closed || !(kind == RadioKind.WiFi ? _sv.Radios.HasWifi : _sv.Radios.HasBluetooth)) return;
         bool on = (kind == RadioKind.WiFi ? _sv.Radios.Wifi : _sv.Radios.Bluetooth) != RadioState.On;
         Paint(kind == RadioKind.WiFi ? _wifi.Circle : _bluetooth.Circle, on); // at once; the real state follows
-        _ = _sv.Radios.SetAsync(kind, on).ContinueWith(_ => Dispatcher.InvokeAsync(ShowRadios));
+        _ = _sv.Radios.SetAsync(kind, on).ContinueWith(_ => Dispatcher.InvokeAsync(() => { if (!_closed) ShowRadios(); }));
     }
 
     void ShowMedia()
@@ -839,6 +884,7 @@ public sealed class ControlCenterPanel : PanelPopup
         // Out and in, each as one movement; a change meanwhile takes over from where they are, and the last one shows.
         Tween.Together(MediaOutMs, [.. parts.Select(p => new Tween.Part(p, OpacityProperty, 0.0, Tween.SineInOut))], () =>
         {
+            if (_closed) return;
             change();
             Tween.Together(MediaInMs, [.. parts.Select(p => new Tween.Part(p, OpacityProperty, 1.0, Tween.Out))]);
         });
@@ -846,6 +892,8 @@ public sealed class ControlCenterPanel : PanelPopup
 
     protected override void OnClosed(EventArgs e)
     {
+        _closed = true;
+        Tween.Stop(this, MorphProperty);
         _unsubscribe();
         CurrentView?.Detach();
         base.OnClosed(e);

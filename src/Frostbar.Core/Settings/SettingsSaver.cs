@@ -12,7 +12,7 @@ namespace Frostbar.Core.Settings;
 /// </summary>
 public sealed class SettingsSaver
 {
-    /// <summary>A save held off by a reader (ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION) is tried this many times in all.</summary>
+    /// <summary>A save held off by a reader or replace lock (sharing/lock/replace IO errors or transient UnauthorizedAccessException) is tried this many times in all.</summary>
     public const int Tries = 5;
     public const int RetryMs = 100;
     /// <summary>A write taking this long or longer is told (<c>slow</c>).</summary>
@@ -55,7 +55,14 @@ public sealed class SettingsSaver
                 else if (took.ElapsedMilliseconds >= SlowMs) _slow?.Invoke(took.ElapsedMilliseconds, tries);
                 return;
             }
-            catch (IOException e) when (tries < Tries && (e.HResult & 0xFFFF) is 32 or 33) { Thread.Sleep(RetryMs); }
+            catch (Exception e) when (tries < Tries && IsRetryable(e)) { Thread.Sleep(RetryMs); }
         }
     }
+
+    static bool IsRetryable(Exception e) => e switch
+    {
+        UnauthorizedAccessException => true,
+        IOException io => (io.HResult & 0xFFFF) is 32 or 33 or 1175 or 1176 or 1177,
+        _ => false,
+    };
 }

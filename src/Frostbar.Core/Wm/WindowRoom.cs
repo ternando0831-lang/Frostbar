@@ -22,7 +22,9 @@ public static class WindowRoom
 
     /// <summary>The window is as good as over its whole monitor (<see cref="CoverSlackPx"/>): a game's, a video's.</summary>
     public static bool Covers(ScreenRect frame, ScreenRect monitor) =>
-        frame.Left <= monitor.Left + CoverSlackPx && frame.Top <= monitor.Top + CoverSlackPx
+        frame.Right > frame.Left && frame.Bottom > frame.Top
+        && monitor.Right > monitor.Left && monitor.Bottom > monitor.Top
+        && frame.Left <= monitor.Left + CoverSlackPx && frame.Top <= monitor.Top + CoverSlackPx
         && frame.Right >= monitor.Right - CoverSlackPx && frame.Bottom >= monitor.Bottom - CoverSlackPx;
 
     /// <summary>
@@ -33,6 +35,9 @@ public static class WindowRoom
     /// </summary>
     public static ScreenRect? Opening(ScreenRect frame, ScreenRect monitor, ScreenRect work, bool sizable)
     {
+        if (frame.Right <= frame.Left || frame.Bottom <= frame.Top
+            || monitor.Right <= monitor.Left || monitor.Bottom <= monitor.Top
+            || work.Right <= work.Left || work.Bottom <= work.Top) return null;
         if (!Meets(frame, monitor) || Covers(frame, monitor)) return null;
         var (left, right) = Fit(frame.Left, frame.Right, work.Left, work.Right, work.Left > monitor.Left, work.Right < monitor.Right, sizable);
         var (top, bottom) = Fit(frame.Top, frame.Bottom, work.Top, work.Bottom, work.Top > monitor.Top, work.Bottom < monitor.Bottom, sizable);

@@ -47,6 +47,7 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
 
     Brush _on = Brushes.DodgerBlue, _off = Brushes.Gray;
     static readonly Brush KnobFill = Frozen(Brushes.White), KnobShadow = Frozen(new SolidColorBrush(Color.FromArgb(0x40, 0, 0, 0)));
+    static readonly Pen KnobRim = FrozenPen(new SolidColorBrush(Color.FromArgb(0x22, 0, 0, 0)), 0.5);
     bool _isOn;
 
     public bool IsOn
@@ -56,7 +57,7 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
         {
             if (_isOn == value) return;
             _isOn = value;
-            Slide();
+            if (!_dragging) Slide();
         }
     }
 
@@ -84,9 +85,11 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
             IsOn = !IsOn;
             Toggled?.Invoke(IsOn);
         });
+        Unloaded += (_, _) => { _pressed = false; _dragging = false; _dragged = false; _captured = false; Hold(false); };
     }
 
-    bool _pressed; // the press began on it: a release that only ends over it (a press elsewhere, a pop-up's dismissing press) does nothing
+    bool _pressed, _dragging, _dragged, _captured; // press & horizontal drag state
+    double _downX, _knob0;
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
@@ -115,6 +118,7 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
     }
 
     static Brush Frozen(Brush b) { if (b.CanFreeze) b.Freeze(); return b; }
+    static Pen FrozenPen(Brush b, double w) { if (b.CanFreeze) b.Freeze(); var p = new Pen(b, w); p.Freeze(); return p; }
 
     readonly bool _animate;
 
@@ -122,7 +126,9 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
 
     protected override void OnRender(DrawingContext dc)
     {
-        double w = ActualWidth, h = ActualHeight, r = h / 2, k = Knob, p = GlassKnob.Shown(Press);
+        double w = ActualWidth, h = ActualHeight;
+        if (w <= h || h <= 4) return;
+        double r = h / 2, k = Knob, p = GlassKnob.Shown(Press);
         // The track fades from the off colour to the on colour as the knob moves.
         void Track(DrawingContext d)
         {
@@ -137,19 +143,33 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
         {
             dc.PushOpacity(1 - p);
             dc.DrawEllipse(KnobShadow, null, new Point(x, r + 0.6), r - 1.2, r - 1.2);
-            dc.DrawEllipse(KnobFill, null, new Point(x, r), r - 1.6, r - 1.6);
+            dc.DrawEllipse(KnobFill, KnobRim, new Point(x, r), r - 1.6, r - 1.6);
             dc.Pop();
         }
-        GlassKnob.Draw(dc, GlassKnob.Pill(new Point(x, r), r - 1.6, p), p, Track);
+        if (p > 0) GlassKnob.Draw(dc, GlassKnob.Pill(new Point(x, r), r - 1.6, p), p, Track);
     }
 
     protected override void OnMouseLeftButtonUp(MouseButtonEventArgs e)
     {
         base.OnMouseLeftButtonUp(e);
         e.Handled = true;
-        Hold(false);
-        if (!_pressed) return;
+        bool wasPressed = _pressed, wasDragged = _dragged, wasCaptured = _captured;
         _pressed = false;
+        _dragging = false;
+        _dragged = false;
+        _captured = false;
+        if (wasCaptured) ReleaseMouseCapture();
+        Hold(false);
+        if (!wasPressed || !IsEnabled) return;
+        if (wasDragged)
+        {
+            bool next = Knob >= 0.5;
+            if (next != _isOn) { _isOn = next; Slide(); Toggled?.Invoke(_isOn); }
+            else Slide();
+            return;
+        }
+        var pos = e.GetPosition(this);
+        if (wasCaptured && (pos.X < 0 || pos.Y < 0 || pos.X > ActualWidth || pos.Y > ActualHeight)) { Slide(); return; }
         IsOn = !IsOn;
         Toggled?.Invoke(IsOn);
     }
@@ -158,13 +178,44 @@ public sealed class PillSwitch : FrameworkElement, Inks.ITinted
     {
         base.OnMouseLeftButtonDown(e);
         e.Handled = true;
+        if (!IsEnabled) return;
         _pressed = true;
+        _downX = e.GetPosition(this).X;
+        _knob0 = Knob;
+        _dragged = false;
+        _captured = CaptureMouse();
+        _dragging = _captured;
         Hold(true);
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        if (!_dragging) return;
+        double dx = e.GetPosition(this).X - _downX;
+        if (!_dragged && Math.Abs(dx) >= 4.5) _dragged = true;
+        if (!_dragged) return;
+        double travel = Math.Max(1, ActualWidth - ActualHeight);
+        Tween.Stop(this, KnobProperty);
+        Knob = Math.Clamp(_knob0 + dx / travel, 0, 1);
+    }
+
+    protected override void OnLostMouseCapture(MouseEventArgs e)
+    {
+        base.OnLostMouseCapture(e);
+        bool was = _captured || _dragging;
+        _pressed = false;
+        _dragging = false;
+        _dragged = false;
+        _captured = false;
+        Hold(false);
+        if (was) Slide();
     }
 
     protected override void OnMouseLeave(MouseEventArgs e)
     {
         base.OnMouseLeave(e);
+        if (_captured) return;
         _pressed = false;
         Hold(false);
     }

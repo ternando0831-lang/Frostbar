@@ -39,13 +39,41 @@ public sealed class IslandModel
     public const double NoticeMs = 2600;
 
     IslandActivity? _playing;
+    bool _playingPaused;
     List<IslandActivity> _progress = [];
     IslandNotice? _notice;
     double _noticeUntil = double.NegativeInfinity;
     bool _open;
 
-    /// <summary>Something plays (<paramref name="appId"/>), or nothing does (null; paused counts as nothing).</summary>
-    public void SetPlaying(string? appId) => _playing = appId == null ? null : new IslandActivity(IslandKind.Playing, appId);
+    /// <summary>
+    /// Something plays (<paramref name="appId"/>), or nothing does (null; paused counts as nothing while closed).
+    /// While the island is open on a playing activity, pausing keeps it open until closed so the user can resume.
+    /// </summary>
+    public void SetPlaying(string? appId, bool playing = true)
+    {
+        if (appId == null)
+        {
+            _playing = null;
+            _playingPaused = false;
+            return;
+        }
+        if (playing)
+        {
+            _playing = new IslandActivity(IslandKind.Playing, appId);
+            _playingPaused = false;
+            return;
+        }
+        if (_open && _playing?.Kind == IslandKind.Playing)
+        {
+            _playing = new IslandActivity(IslandKind.Playing, appId);
+            _playingPaused = true;
+        }
+        else
+        {
+            _playing = null;
+            _playingPaused = false;
+        }
+    }
 
     /// <summary>The apps progressing now, the latest first.</summary>
     public void SetProgress(IEnumerable<IslandActivity> progress) => _progress = progress.Where(p => p.Kind == IslandKind.Progress).ToList();
@@ -68,7 +96,15 @@ public sealed class IslandModel
         return true;
     }
 
-    public void Close() => _open = false;
+    public void Close()
+    {
+        _open = false;
+        if (_playingPaused)
+        {
+            _playing = null;
+            _playingPaused = false;
+        }
+    }
 
     IslandActivity? Main() => _playing ?? _progress.FirstOrDefault();
 

@@ -76,6 +76,8 @@ public static class Glyphs
     public static readonly Geometry Previous = G("M14.5,3.5 L8,8 L14.5,12.5 Z M8,3.5 L1.5,8 L8,12.5 Z");
     /// <summary>A chevron (stroke): more behind this.</summary>
     public static readonly Geometry Chevron = G("M6,3.5 L10.5,8 L6,12.5");
+    /// <summary>Compact up/down chevrons (stroke): macOS pop-up button indicator.</summary>
+    public static readonly Geometry UpDownChevrons = G("M4.5,6.2 L8,2.8 L11.5,6.2 M4.5,9.8 L8,13.2 L11.5,9.8");
     /// <summary>Two chevrons (stroke): the menu bar's » for the tray icons that do not fit (stage 0-8, the user's choice A).</summary>
     public static readonly Geometry Overflow = G("M3.5,4 L7.5,8 L3.5,12 M8.5,4 L12.5,8 L8.5,12");
     /// <summary>A padlock: a secured network (fill).</summary>

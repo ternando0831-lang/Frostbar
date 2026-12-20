@@ -81,6 +81,15 @@ public sealed class OverviewController : IDisposable
     string? _app;
 
     public bool IsOpen => _open;
+    /// <summary>Raised when Mission Control opens or switches virtual desktops (cancels any armed launch Space transition).</summary>
+    public event Action? OpeningOrSwitching;
+    /// <summary>Overview overlay windows without a WindowBackdrop (desktop strip and close buttons) for capture exclusion.</summary>
+    public IEnumerable<IntPtr> ExtraWindowHandles()
+    {
+        if (_strip?.Handle is { } sh && sh != IntPtr.Zero) yield return sh;
+        if (_close?.Handle is { } ch && ch != IntPtr.Zero) yield return ch;
+        if (_deskClose?.Handle is { } dh && dh != IntPtr.Zero) yield return dh;
+    }
     /// <summary>Under an E2E spec: whether a window may be closed or moved to another desktop from here (the spec guard); null: any.</summary>
     public Func<IntPtr, bool>? MayActOn { get; set; }
     /// <summary>Diagnostics: windows closed from here, and rearrangements while open.</summary>
@@ -133,8 +142,9 @@ public sealed class OverviewController : IDisposable
     /// <summary>The displays changed: an open overview closes (its windows' places are of the screen before); at another scale its window is made again.</summary>
     public void MoveTo(MonitorInfo mon)
     {
-        bool rescaled = mon.Dpi != _mon.Dpi;
+        bool rescaled = mon.Dpi != _mon.Dpi || !string.Equals(mon.Device, _mon.Device, StringComparison.OrdinalIgnoreCase);
         _mon = mon;
+        _deskCloseLater?.Stop();
         if (_open || rescaled) Finish();
         if (!rescaled) return;
         _window?.Close();
@@ -208,6 +218,7 @@ public sealed class OverviewController : IDisposable
     {
         _walls ??= NewWallpapers();
         if (_strip != null) return _strip;
+        ShellStyles.EnsureInstalled(_theme.Current);
         var s = new DesktopStripWindow { Animate = () => Animations };
         s.Chosen += GoTo;
         s.AddClicked += AddDesktop;
@@ -256,6 +267,7 @@ public sealed class OverviewController : IDisposable
             Finish(); // opened again while closing: start over from where the windows are
         }
         _opening++;
+        OpeningOrSwitching?.Invoke();
         var sw = Stopwatch.StartNew();
         int queued = pressTime != 0 ? Math.Max(0, Environment.TickCount - pressTime) : 0;
         _mon = Monitors.Get(_mon.Handle) ?? _mon;
@@ -267,7 +279,7 @@ public sealed class OverviewController : IDisposable
 
         var w = Ensure();
         var fg = Native.GetForegroundWindow();
-        if (fg != w.Handle) _previous = fg;
+        if (fg != w.Handle) _previous = VirtualDesktops.CanRestoreFocus(fg) ? fg : IntPtr.Zero;
         _app = appId;
         _selection = -1;
         _pointed = _changed = _repoint = false;
@@ -333,9 +345,9 @@ public sealed class OverviewController : IDisposable
     /// The desktops as the strip shows them, in their order: from the registry (<paramref name="known"/>: the private
     /// manager's list, which has a desktop added a moment ago), named, with their wallpapers (null while decoded).
     /// </summary>
-    List<DesktopStripWindow.Desktop> ReadDesktops(List<(Guid Id, string Name)>? known)
+    List<DesktopStripWindow.Desktop> ReadDesktops(List<(Guid Id, string Name)>? known, Guid? currentOverride = null)
     {
-        Guid current = VirtualDesktops.Current();
+        Guid current = currentOverride is { } ov && ov != Guid.Empty ? ov : VirtualDesktops.Current();
         var order = known?.Select(k => k.Id).ToList() ?? DesktopStrip.Order(VirtualDesktops.Order(), current).ToList();
         if (order.Count == 0) order.Add(current); // none written yet: the one desktop there is
         var own = order.Select(id => known?.FirstOrDefault(k => k.Id == id).Name is { Length: > 0 } n ? n : VirtualDesktops.Name(id)).ToList();
@@ -367,6 +379,8 @@ public sealed class OverviewController : IDisposable
         return map;
     }
 
+    int _stripGen;
+
     void ShowStrip(Rect place, double fadeMs)
     {
         var strip = EnsureStrip();
@@ -378,22 +392,58 @@ public sealed class OverviewController : IDisposable
         // The registry's list lacks a desktop added a moment ago (ADR-014): the private manager's, when it answers (and
         // the add button, when the manager had not answered by the time the strip was laid out). Asked off the UI thread
         // each time: an answer known costs nothing, a "not there" is asked again after a while.
+        int gen = ++_stripGen;
         var shown = strip.Desktops.Select(d => d.Id).ToList();
-        Task.Run(() => DesktopsInternal.Check() ? DesktopsInternal.Desktops() : null).ContinueWith(t =>
+        Guid shownCurrent = strip.Desktops.FirstOrDefault(d => d.Current)?.Id ?? Guid.Empty;
+        Task.Run(() => DesktopsInternal.Check() ? (DesktopsInternal.Desktops(), DesktopsInternal.Current()) : (null, (Guid?)null)).ContinueWith(t =>
         {
-            if (!_open || _closing || !_stripOn || t.Result is not { } known) return;
-            if (withAdd && known.Select(k => k.Id).SequenceEqual(shown)) return;
-            Relay(known);
+            if (gen != _stripGen || !_open || _closing || !_stripOn || !t.IsCompletedSuccessfully || t.Result.Item1 is not { } known) return;
+            var cur = t.Result.Item2;
+            if (withAdd && known.Select(k => k.Id).SequenceEqual(shown) && (cur == null || cur == shownCurrent)) return;
+            Relay(known, cur);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
     /// <summary>The strip laid out again for <paramref name="known"/> (a desktop added), its windows drawn again.</summary>
-    void Relay(List<(Guid Id, string Name)>? known)
+    void Relay(List<(Guid Id, string Name)>? known, Guid? current = null)
     {
         if (_strip == null || _window == null) return;
         double s = _mon.Scale;
-        _strip.Lay(ReadDesktops(known), new Rect(_strip.Left, _strip.Top, _strip.Width, DesktopStripWindow.StripHeight), Aspect, DesktopsInternal.Available, _strings()["desk.add"]);
+        _strip.Lay(ReadDesktops(known, current), new Rect(_strip.Left, _strip.Top, _strip.Width, DesktopStripWindow.StripHeight), Aspect, DesktopsInternal.Available, _strings()["desk.add"]);
         if (!_stripWindows) _strip.ShowWindows(DesktopWindows(), _mon.Bounds, s);
+    }
+
+    /// <summary>
+    /// The virtual desktop changed externally (e.g. Win+Ctrl+Left/Right while the overview is open): refresh the
+    /// strip's current highlight without letting registry lag drop newly added desktops, drop any stale focus-restore
+    /// target from the previous desktop, and rearrange.
+    /// </summary>
+    public void OnDesktopChanged()
+    {
+        if (!_open || _closing) return;
+        if (_previous != IntPtr.Zero && !VirtualDesktops.CanRestoreFocus(_previous)) _previous = IntPtr.Zero;
+        if (_dragging) StopDragging();
+        if (_stripOn && _strip != null)
+        {
+            int gen = ++_stripGen;
+            if (DesktopsInternal.Available)
+            {
+                Guid cur = VirtualDesktops.Current();
+                var existing = _strip.Desktops.Select(d => (d.Id, d.Name)).ToList();
+                if (existing.Count > 0 && cur != Guid.Empty && existing.Any(d => d.Id == cur)) Relay(existing, cur);
+                Task.Run(() => (DesktopsInternal.Desktops(), DesktopsInternal.Current())).ContinueWith(t =>
+                {
+                    if (gen == _stripGen && _open && !_closing && _stripOn && t.IsCompletedSuccessfully && t.Result.Item1 is { } known)
+                        Relay(known, t.Result.Item2);
+                }, TaskScheduler.FromCurrentSynchronizationContext());
+            }
+            else
+            {
+                Relay(null);
+            }
+        }
+        if (_animator.Running) _changed = true;
+        else Rearrange();
     }
 
     /// <summary>A desktop's picture was clicked: the current one goes back to the app in front; another is gone to.</summary>
@@ -401,6 +451,7 @@ public sealed class OverviewController : IDisposable
     {
         if (!_open || _closing) return;
         if (_strip?.Desktops.FirstOrDefault(d => d.Id == desktop) is not { } d || d.Current) { CloseTo(-1, restore: true); return; }
+        OpeningOrSwitching?.Invoke();
         Log.Info($"overview: to desktop {desktop}");
         Switches++;
         int opening = _opening;
@@ -474,12 +525,13 @@ public sealed class OverviewController : IDisposable
     void AddDesktop()
     {
         if (!_open || _closing || !DesktopsInternal.Available) return;
-        Task.Run(() => DesktopsInternal.Create() is { } id ? (id, DesktopsInternal.Desktops()) : ((Guid, List<(Guid, string)>?)?)null).ContinueWith(t =>
+        int gen = ++_stripGen;
+        Task.Run(() => DesktopsInternal.Create() is { } id ? (id, DesktopsInternal.Desktops(), DesktopsInternal.Current()) : ((Guid, List<(Guid, string)>?, Guid?)?)null).ContinueWith(t =>
         {
-            if (t.Result is not { } added) { Log.Warn("overview: no desktop added"); return; }
+            if (!t.IsCompletedSuccessfully || t.Result is not { } added) { Log.Warn("overview: no desktop added", t.Exception?.InnerException); return; }
             Log.Info($"overview: desktop {added.Item1} added");
             Adds++;
-            if (_open && !_closing && _stripOn) Relay(added.Item2);
+            if (gen == _stripGen && _open && !_closing && _stripOn) Relay(added.Item2, added.Item3);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -528,12 +580,13 @@ public sealed class OverviewController : IDisposable
         if (!_open || _closing || _strip == null) return;
         if (DesktopStrip.Fallback(_strip.Desktops.Select(d => d.Id).ToList(), desktop) is not { } fallback) return;
         Log.Info($"overview: removing desktop {desktop} (its windows go to {fallback})");
-        Task.Run(() => DesktopsInternal.Remove(desktop, fallback) ? DesktopsInternal.Desktops() : null).ContinueWith(t =>
+        int gen = ++_stripGen;
+        Task.Run(() => DesktopsInternal.Remove(desktop, fallback) ? (DesktopsInternal.Desktops(), DesktopsInternal.Current()) : (null, (Guid?)null)).ContinueWith(t =>
         {
-            if (t.Result is not { } known) { Log.Warn($"overview: desktop {desktop} not removed"); return; }
+            if (!t.IsCompletedSuccessfully || t.Result.Item1 is not { } known) { Log.Warn($"overview: desktop {desktop} not removed", t.Exception?.InnerException); return; }
             Removes++;
             // Its windows came here or went to another desktop: the model's change rearranges the windows below.
-            if (_open && !_closing && _stripOn) Relay(known);
+            if (gen == _stripGen && _open && !_closing && _stripOn) Relay(known, t.Result.Item2);
         }, TaskScheduler.FromCurrentSynchronizationContext());
     }
 
@@ -569,7 +622,7 @@ public sealed class OverviewController : IDisposable
         _giveRun = true;
         _givenFor.Restart();
         Given++;
-        _animator.Run([(it.Thumb, it.To, Scaled(it.To, PressGive.Window))], Motion.BouncePress, Motion.Out, () => _giveRun = false);
+        _animator.Run([(it.Thumb, it.To, Scaled(it.To, PressGive.Window))], Motion.BouncePress, Motion.Out, GiveDone);
     }
 
     /// <summary>Let go (a click, or nothing): it springs back from about where it is.</summary>
@@ -580,7 +633,13 @@ public sealed class OverviewController : IDisposable
         if (!_open || _closing || !_items.Contains(it)) return;
         double k = PressGive.Pressing(1, PressGive.Window, _givenFor.Elapsed.TotalMilliseconds);
         _giveRun = true;
-        _animator.Run([(thumb, Scaled(it.To, k), it.To)], Motion.BounceRelease, t => Motion.Spring(t, PressGive.Damping), () => _giveRun = false);
+        _animator.Run([(thumb, Scaled(it.To, k), it.To)], Motion.BounceRelease, t => Motion.Spring(t, PressGive.Damping), GiveDone);
+    }
+
+    void GiveDone()
+    {
+        _giveRun = false;
+        if (_open && !_closing && _changed && !_dragging) Rearrange();
     }
 
     /// <summary>
@@ -650,13 +709,19 @@ public sealed class OverviewController : IDisposable
         if (target is { } desktop && desktop != CurrentDesktop())
         {
             var h = it.Hwnd;
+            var from = _dragged;
             it.Thumb.Hide(); // it leaves this desktop: the model's change takes its place away
             Log.Info($"overview: window 0x{h:X} to desktop {desktop}");
             Task.Run(() => DesktopsInternal.MoveWindow(h, desktop)).ContinueWith(t =>
             {
-                if (t.Result) { Moves++; return; }
-                Log.Warn($"overview: window 0x{h:X} not moved to desktop {desktop}");
-                if (_open && !_closing && _items.Contains(it)) FlyBack(it, _dragged);
+                if (t.IsCompletedSuccessfully && t.Result)
+                {
+                    Moves++;
+                    if (_open && !_closing && _changed && !_animator.Running && !_dragging) Rearrange();
+                    return;
+                }
+                Log.Warn($"overview: window 0x{h:X} not moved to desktop {desktop}", t.Exception?.InnerException);
+                if (_open && !_closing && _items.Contains(it)) FlyBack(it, from);
             }, TaskScheduler.FromCurrentSynchronizationContext());
             return;
         }
@@ -775,6 +840,20 @@ public sealed class OverviewController : IDisposable
     /// <summary>Closes it: the windows fly back; <paramref name="chosen"/> (or the app that was in front) comes forward.</summary>
     public void Close() => CloseTo(-1, restore: true);
 
+    /// <summary>
+    /// Closes Mission Control immediately without animations or focus restore (e.g. before a cross-desktop launch or
+    /// explicit desktop switch). Returns true if Mission Control was open or closing and was hidden.
+    /// </summary>
+    public bool CloseImmediately()
+    {
+        if (!_open && !_closing) return false;
+        _opening++;
+        Finish();
+        if (_window != null) Fades.TakePresses(_window);
+        if (_strip != null) Fades.Reset(_strip, null);
+        return true;
+    }
+
     void CloseTo(int chosen, bool restore)
     {
         if (!_open || _closing || _window == null) return;
@@ -785,7 +864,7 @@ public sealed class OverviewController : IDisposable
         _window.Point(null, "", null);
         _window.Empty(null, Rect.Empty);
         if (chosen >= 0 && chosen < _items.Count) WindowActions.ForceForeground(_items[chosen].Hwnd);
-        else if (restore && _previous != IntPtr.Zero && Native.IsWindow(_previous)) WindowActions.ForceForeground(_previous);
+        else if (restore && VirtualDesktops.CanRestoreFocus(_previous)) WindowActions.ForceForeground(_previous);
         double ms = Animations ? CloseMs : 0;
         _window.Dim(false, ms);
         Fades.PassPresses(_window); // as its windows fly back a click goes to what is behind (into the window chosen, it was lost)
@@ -802,7 +881,9 @@ public sealed class OverviewController : IDisposable
     /// <summary>Hides the window and lets the thumbnails go (also when opened again before the closing ended).</summary>
     void Finish()
     {
+        ++_stripGen;
         _animator.Stop();
+        _deskCloseLater?.Stop();
         foreach (var i in _items) i.Thumb?.Dispose();
         foreach (var z in _zoomThumbs) z.Dispose();
         _zoomThumbs.Clear();
@@ -882,7 +963,7 @@ public sealed class OverviewController : IDisposable
         if (_icons == null)
         {
             _icons = new IconService(_ui, (int)Math.Ceiling(20 * _mon.Scale));
-            _icons.Loaded += _ => { if (_selection >= 0 && _selection < _items.Count && !_animator.Running) Select(_selection, _pointed); };
+            _icons.Loaded += _ => { if (!_open || _closing) return; if (_selection >= 0 && _selection < _items.Count && !_animator.Running) Select(_selection, _pointed); };
         }
         return _icons.Get("overview:" + it.AppId, _identity.IconSource(it.AppId, it.Exe));
     }
@@ -1002,6 +1083,7 @@ public sealed class OverviewController : IDisposable
 
     public void Dispose()
     {
+        _deskCloseLater?.Stop();
         Finish();
         if (_windows != null) _windows.Changed -= OnWindowsChanged;
         _windows = null;

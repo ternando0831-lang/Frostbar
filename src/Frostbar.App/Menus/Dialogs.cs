@@ -34,6 +34,7 @@ public class DialogWindow : Window
 
     public DialogWindow(string title, ThemeSnapshot t)
     {
+        ShellStyles.EnsureInstalled(t);
         Theme = t;
         Title = title;
         NativeFrame.Apply(this); // a real frame: Windows animates opening and closing
@@ -53,11 +54,43 @@ public class DialogWindow : Window
         bool blur = t.BlurAllowed;
         Background = blur ? Brushes.Transparent : new SolidColorBrush(t.Dark ? Color.FromRgb(0x2B, 0x2B, 0x2B) : Color.FromRgb(0xF2, 0xF2, 0xF2));
 
-        var close = new Ellipse { Width = 12, Height = 12, Fill = new SolidColorBrush(Color.FromRgb(0xFF, 0x5F, 0x57)), Cursor = Cursors.Hand, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(14, 14, 0, 0) };
+        var closeActive = new SolidColorBrush(Color.FromRgb(0xFF, 0x5F, 0x57));
+        var closePressed = new SolidColorBrush(Color.FromRgb(0xDF, 0x47, 0x40));
+        var closeInactive = new SolidColorBrush(t.Dark ? Color.FromRgb(0x4D, 0x4D, 0x4D) : Color.FromRgb(0xC8, 0xC8, 0xC8));
+        var closeDot = new Ellipse { Width = 12, Height = 12, Fill = closeActive, Stroke = new SolidColorBrush(Color.FromArgb(t.Dark ? (byte)0x28 : (byte)0x22, 0, 0, 0)), StrokeThickness = 0.5 };
+        var closeCross = Glyphs.Stroke(Glyphs.Cross, 8, new SolidColorBrush(Color.FromArgb(0xCC, 0x4D, 0x00, 0x00)), 2.2);
+        closeCross.HorizontalAlignment = HorizontalAlignment.Center;
+        closeCross.VerticalAlignment = VerticalAlignment.Center;
+        closeCross.IsHitTestVisible = false;
+        closeCross.Visibility = Visibility.Collapsed;
+        var close = new Grid
+        {
+            Width = 12, Height = 12, Cursor = Cursors.Hand, Background = Brushes.Transparent,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top, Margin = new Thickness(14, 14, 0, 0),
+        };
+        close.Children.Add(closeDot);
+        close.Children.Add(closeCross);
+        bool closeHover = false, closeDown = false, windowActive = true;
+        void PaintClose()
+        {
+            closeDot.Fill = closeDown ? closePressed : (windowActive || closeHover) ? closeActive : closeInactive;
+            closeCross.Visibility = closeHover ? Visibility.Visible : Visibility.Collapsed;
+        }
+        close.MouseEnter += (_, _) => { closeHover = true; PaintClose(); };
+        close.MouseLeave += (_, _) => { closeHover = false; closeDown = false; PaintClose(); };
         // The press stays here: the window's drag below would start Windows' move loop, which takes the button-up, and the
         // dot never closed anything (2026-10-12; the welcome window's language choice was lost the same way).
-        close.MouseLeftButtonDown += (_, e) => e.Handled = true;
-        close.MouseLeftButtonUp += (_, _) => Close();
+        close.MouseLeftButtonDown += (_, e) => { e.Handled = true; closeDown = true; PaintClose(); };
+        close.MouseLeftButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+            bool wasDown = closeDown;
+            closeDown = false;
+            PaintClose();
+            if (wasDown) Close();
+        };
+        Activated += (_, _) => { windowActive = true; PaintClose(); };
+        Deactivated += (_, _) => { windowActive = false; PaintClose(); };
         CloseDot = close;
         var root = new Grid();
         root.Children.Add(Body);
@@ -187,11 +220,21 @@ public sealed class Dialogs(Func<ThemeSnapshot> theme, Func<Strings> strings, Ap
 
     // One of each at a time: asked again (Ctrl+Alt+Esc twice, Restart… from the menu and from the search), another window
     // opened exactly over the first, and a countdown left behind the one cancelled restarted the PC at 0.
-    DialogWindow? _forceQuit, _power;
+    DialogWindow? _forceQuit, _forceQuitConfirm, _power;
 
     public void ForceQuit()
     {
-        if (_forceQuit is { } open) { open.Activate(); return; }
+        if (_forceQuit is { } open)
+        {
+            VirtualDesktops.MoveOwnWindowToCurrent(new WindowInteropHelper(open).Handle);
+            open.ShowInFront();
+            if (_forceQuitConfirm is { } confirm)
+            {
+                VirtualDesktops.MoveOwnWindowToCurrent(new WindowInteropHelper(confirm).Handle);
+                confirm.ShowInFront();
+            }
+            return;
+        }
         var s = strings();
         var w = new DialogWindow(s["dlg.forceQuitTitle"], theme()) { Width = 440, SizeToContent = SizeToContent.Height };
         var body = (StackPanel)((Grid)w.Content).Children[0];
@@ -219,7 +262,7 @@ public sealed class Dialogs(Func<ThemeSnapshot> theme, Func<Strings> strings, Ap
         {
             apps.Clear();
             list.Items.Clear();
-            foreach (var g in WindowList.AppWindows().GroupBy(h => identity.AppIdForWindow(h)))
+            foreach (var g in WindowList.AppWindowsOfAllDesktops().Select(x => x.Hwnd).GroupBy(h => identity.AppIdForWindow(h)))
             {
                 // The app's own processes: a packaged app's window belongs to ApplicationFrameHost, shared by all of them.
                 var pids = g.Select(Native.AppProcessId).Where(p => p != 0).ToHashSet();
@@ -236,12 +279,18 @@ public sealed class Dialogs(Func<ThemeSnapshot> theme, Func<Strings> strings, Ap
         list.SelectionChanged += (_, _) => button.IsEnabled = list.SelectedIndex >= 0;
         button.Click += (_, _) =>
         {
+            if (_forceQuitConfirm is { } existing)
+            {
+                VirtualDesktops.MoveOwnWindowToCurrent(new WindowInteropHelper(existing).Handle);
+                existing.ShowInFront();
+                return;
+            }
             int i = list.SelectedIndex;
             if (i < 0) return;
             var (name, pids) = apps[i];
             // Asked in the shell's own alert (it was Windows' message box: light and square in a dark shell, its
             // buttons in Windows' language and "OK" for the action).
-            Confirm(t, s.F("dlg.forceQuitQuestion", name), s["dlg.forceQuitDetail"], s["dlg.cancel"], s["dlg.forceQuit"], () =>
+            var confirm = Confirm(t, s.F("dlg.forceQuitQuestion", name), s["dlg.forceQuitDetail"], s["dlg.cancel"], s["dlg.forceQuit"], () =>
             {
                 bool ok = true;
                 foreach (var pid in pids)
@@ -250,14 +299,17 @@ public sealed class Dialogs(Func<ThemeSnapshot> theme, Func<Strings> strings, Ap
                     catch (ArgumentException) { } // gone meanwhile
                     catch (Exception ex) { ok = false; Log.Warn($"force quit pid {pid} failed", ex); }
                 }
+                if (_forceQuit != w) return;
                 failed.Text = ok ? "" : s.F("dlg.forceQuitFailed", name);
                 failed.Visibility = ok ? Visibility.Collapsed : Visibility.Visible;
                 Fill();
                 w.Activate();
             });
+            _forceQuitConfirm = confirm;
+            confirm.Closed += (_, _) => { if (_forceQuitConfirm == confirm) _forceQuitConfirm = null; };
         };
         _forceQuit = w;
-        w.Closed += (_, _) => _forceQuit = null;
+        w.Closed += (_, _) => { _forceQuit = null; _forceQuitConfirm?.Close(); };
         w.ShowInFront();
     }
 

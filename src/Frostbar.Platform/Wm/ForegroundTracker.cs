@@ -81,6 +81,7 @@ public sealed class ForegroundTracker : IDisposable
         //    row: the stale value right after a switch (see 1) lasts well under 400 ms.
         ticker.Add("foreground", TimeSpan.FromMilliseconds(400), () =>
         {
+            if (_disposed) return;
             var fg = Native.GetForegroundWindow();
             if (fg == _lastSeen) { _candidate = IntPtr.Zero; return; }
             if (fg != _candidate) { _candidate = fg; return; }
@@ -88,6 +89,7 @@ public sealed class ForegroundTracker : IDisposable
             _candidate = IntPtr.Zero;
             ui.BeginInvoke(() =>
             {
+                if (_disposed) return;
                 var root = Native.GetAncestor(fg, Native.GA_ROOTOWNER);
                 if (Current != null && (root != IntPtr.Zero ? root : fg) == Current.Hwnd) return;
                 Stats.Inc("foreground.poll");
@@ -100,6 +102,7 @@ public sealed class ForegroundTracker : IDisposable
     readonly System.Windows.Threading.DispatcherTimer _waitShow;
     readonly BackgroundTicker _ticker;
     volatile IntPtr _lastSeen, _candidate;
+    volatile bool _disposed;
     IntPtr _pending;
     int _waitForShow;
 
@@ -126,6 +129,33 @@ public sealed class ForegroundTracker : IDisposable
         if (Current == null && WindowList.AppWindows().FirstOrDefault() is var top && top != IntPtr.Zero) Evaluate(top);
     }
 
+    /// <summary>
+    /// The virtual desktop changed: re-evaluate the foreground window, and if the tracked front app no longer has its
+    /// window on this desktop (e.g. an empty desktop where Windows left the previous desktop's cloaked window or a
+    /// shell surface in front), fall back to this desktop's top window or the desktop itself (Finder/Explorer).
+    /// </summary>
+    public void OnDesktopChanged()
+    {
+        if (_disposed) return;
+        _lastSeen = IntPtr.Zero;
+        _candidate = IntPtr.Zero;
+        var fg = Native.GetForegroundWindow();
+        if (Evaluate(fg) == Skip.None) return;
+        bool currentAliveHere = Current is { IsDesktop: false } cur && Native.IsWindow(cur.Hwnd) && !Native.IsIconic(cur.Hwnd)
+            && VirtualDesktops.PresenceOf(cur.Hwnd) == Core.Wm.Presence.Here;
+        var top = currentAliveHere ? IntPtr.Zero : WindowList.AppWindows().FirstOrDefault(h => !Native.IsIconic(h));
+        switch (Core.Wm.DesktopSwitchRules.PickFallback(Current != null, Current?.IsDesktop == true, currentAliveHere, top != IntPtr.Zero))
+        {
+            case Core.Wm.DesktopFrontAction.KeepCurrent:
+                return;
+            case Core.Wm.DesktopFrontAction.UseTopWindow:
+                if (top != IntPtr.Zero && Evaluate(top) == Skip.None) return;
+                break;
+        }
+        var shell = Native.GetShellWindow();
+        if (shell != IntPtr.Zero) Evaluate(shell);
+    }
+
     public Skip Evaluate(IntPtr fg)
     {
         if (fg == IntPtr.Zero) return Skip.NotAnApp;
@@ -140,11 +170,20 @@ public sealed class ForegroundTracker : IDisposable
         uint pid = Native.AppOrWindowProcessId(root); // a packaged app's own process, not ApplicationFrameHost
         var exe = Native.ProcessPath(pid);
         if (!desktop && exe != null && ShellExes.Contains(Path.GetFileName(exe))) { Log.Debug($"foreground: shell process {Path.GetFileName(exe)} {cls}"); return Skip.NotAnApp; }
-        if (!desktop && !Native.IsWindowVisible(root)) return Skip.NotShownYet;
+        if (!desktop)
+        {
+            var presence = VirtualDesktops.PresenceOf(root);
+            if (presence == Core.Wm.Presence.Elsewhere)
+            {
+                Log.Debug($"foreground: window on another desktop {cls}");
+                return Skip.NotAnApp;
+            }
+            if (!Native.IsWindowVisible(root) || presence == Core.Wm.Presence.Hidden) return Skip.NotShownYet;
+        }
 
         string appId = desktop ? "Microsoft.Windows.Explorer" : _identity.AppIdForWindow(root);
         var f = new FrontWindow(root, pid, exe, appId, _identity.DisplayName(appId, exe), desktop, Native.IsMoreElevatedThanUs(pid));
-        bool sameApp = Current != null && Current.AppId == f.AppId && Current.IsDesktop == f.IsDesktop;
+        bool sameApp = Current != null && string.Equals(Current.AppId, f.AppId, StringComparison.OrdinalIgnoreCase) && Current.IsDesktop == f.IsDesktop;
         Current = f;
         if (!sameApp) Log.Debug($"front app: {f.DisplayName} ({Path.GetFileName(exe)}){(f.Elevated ? " [elevated]" : "")}");
         Changed?.Invoke(f);
@@ -155,11 +194,21 @@ public sealed class ForegroundTracker : IDisposable
     public List<IntPtr> WindowsOf(FrontWindow app)
     {
         if (app.IsDesktop) return WindowList.AppWindows().Where(h => Native.ClassName(h) == "CabinetWClass").ToList();
-        return WindowList.AppWindows().Where(h => Native.ProcessId(h) == app.Pid || _identity.AppIdForWindow(h) == app.AppId).ToList();
+        bool matchPid = app.Pid != 0 && !string.Equals(app.ExeName, "ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase);
+        return WindowList.AppWindows().Where(h =>
+        {
+            if (matchPid)
+            {
+                uint pid = Native.AppOrWindowProcessId(h);
+                if (pid == app.Pid && !(Native.ClassName(h) == "ApplicationFrameWindow" && pid == Native.ProcessId(h))) return true;
+            }
+            return string.Equals(_identity.AppIdForWindow(h), app.AppId, StringComparison.OrdinalIgnoreCase);
+        }).ToList();
     }
 
     public void Dispose()
     {
+        _disposed = true;
         _ticker.Remove("foreground");
         _waitShow.Stop();
         if (_hook != IntPtr.Zero) Native.UnhookWinEvent(_hook);

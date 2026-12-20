@@ -15,6 +15,34 @@ public static class TrayPlaces
     public static TrayPlace Parse(string? name) => Array.IndexOf(Names, name) is var i and >= 0 ? (TrayPlace)i : TrayPlace.Bar;
 
     public static string Name(TrayPlace place) => Names[(int)place];
+
+    /// <summary>
+    /// Where an icon goes: where it was put on its own (menuBar.trayIcons), else where every icon goes
+    /// (menuBar.trayIconsDefault: the page's "All Icons" row, which icons seen for the first time follow too).
+    /// </summary>
+    public static TrayPlace Of(IReadOnlyDictionary<string, string> chosen, string key, string? every) =>
+        chosen.TryGetValue(key, out var own) ? Parse(own) : Parse(every);
+
+    /// <summary>One icon put somewhere: an entry of its own only while that is not where every icon goes.</summary>
+    public static void Put(IDictionary<string, string> chosen, string key, TrayPlace place, string? every)
+    {
+        if (place == Parse(every)) chosen.Remove(key);
+        else chosen[key] = Name(place);
+    }
+
+    /// <summary>Every icon put somewhere, those not running now too: each icon's own place dropped. The new menuBar.trayIconsDefault.</summary>
+    public static string PutAll(IDictionary<string, string> chosen, TrayPlace place)
+    {
+        chosen.Clear();
+        return Name(place);
+    }
+
+    /// <summary>What the "All Icons" row shows: where every icon goes while each listed icon is there, else none.</summary>
+    public static TrayPlace? Common(IReadOnlyDictionary<string, string> chosen, IEnumerable<string> keys, string? every)
+    {
+        var all = Parse(every);
+        return keys.All(k => Of(chosen, k, every) == all) ? all : null;
+    }
 }
 
 /// <summary>A tray icon as the fit sees it: its key, where the user wants it and its width on the bar (DIPs).</summary>

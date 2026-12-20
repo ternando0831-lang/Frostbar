@@ -36,9 +36,11 @@ public static class SettingsStore
             // or else the defaults. Its first save had put the broken file in place of that .bak (File.Replace), so the
             // broken one goes once copied (2026-11-06 review: a power cut after a write left the user with defaults).
             var copy = path + ".corrupt-" + DateTime.Now.ToString("yyyyMMdd-HHmmss", System.Globalization.CultureInfo.InvariantCulture);
-            try { File.Copy(path, copy, overwrite: true); } catch (IOException) { copy = null; }
+            try { File.Copy(path, copy, overwrite: true); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { copy = null; }
             var backup = FromBackup(path);
-            if (copy != null && backup != null) try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            // Delete the broken file once copied even when .bak could not be read: otherwise the next Save uses
+            // File.Replace and overwrites a good (e.g. momentarily locked) .bak with the broken file.
+            if (copy != null) try { File.Delete(path); } catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
             return (backup ?? Fresh()) with { CorruptCopy = copy };
         }
         s ??= new AppSettings();

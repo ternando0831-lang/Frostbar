@@ -4,6 +4,7 @@ using System.Windows.Media;
 using System.Windows.Media.Animation;
 using System.Windows.Threading;
 using Frostbar.Platform.Dwm;
+using Frostbar.Platform.Infrastructure;
 using Frostbar.Platform.Interop;
 using Motion = Frostbar.Core.Shell.MotionTable;
 
@@ -25,15 +26,11 @@ public static class Fades
 
     /// <summary>
     /// macOS 27's glass materializing (the user's "B", 2026-10-18; <c>Lab mock motion</c>): a panel of pieces grows out of
-    /// its menu bar item from this scale, its glass first and its content a little after, and goes back into it.
+    /// its menu bar item (each panel's curve: Core's <see cref="Frostbar.Core.Shell.Materializing"/>, its spring the user's
+    /// "なんか動きが硬い" after it eased out and stopped), its glass first and its content after, and goes back into it,
+    /// shrinking to this scale.
     /// </summary>
-    public const double MaterializeFrom = 0.6, MaterializeInMs = Motion.MaterializeIn, MaterializeOutMs = Motion.MaterializeOut;
-
-    /// <summary>
-    /// How springy the growing is (Core's DockMotion.Spring: past full size by about 3% of the way, back, settled): the
-    /// user's "なんか動きが硬い" (2026-10-18) after it eased out and stopped.
-    /// </summary>
-    public const double MaterializeDamping = 0.72;
+    public const double MaterializeFrom = 0.7, MaterializeOutMs = Motion.MaterializeOut;
 
     /// <summary>After each frame of the fades (pieces of glass follow content scaled without a layout pass).</summary>
     public static event Action? Stepped;
@@ -54,7 +51,8 @@ public static class Fades
     /// </param>
     public static void FadeOut(Window w, WindowBackdrop? backdrop, double ms, Action done, double contentShare = 1)
     {
-        Appearing.RemoveAll(a => ReferenceEquals(a.Window, w)); // a fade in cut short: the fade out goes on from there
+        foreach (var f in Fading.Where(f => ReferenceEquals(f.Window, w)).ToList()) f.Stop();
+        CancelAppearing(w, backdrop); // a fade in cut short: restore glass state before fading out
         if (ms <= 0 || !w.IsVisible || w.Content is not UIElement root) { done(); return; }
         w.IsHitTestVisible = false;
         PassPresses(w);
@@ -169,14 +167,18 @@ public static class Fades
 
     /// <summary>
     /// A window's content and plate fading in: how long; its steps once it is drawn. With <paramref name="Center"/> it
-    /// materializes instead: grows from there (the content's coordinates), its plate before its content.
+    /// materializes instead: grows from there (the content's coordinates) as <paramref name="Grow"/> has it, its plate
+    /// before its content.
     /// </summary>
-    sealed record Appear(Window Window, UIElement Root, WindowBackdrop? Backdrop, double Ms, ScaleTransform? Zoom, Func<Point>? Center = null, bool PresenceOnly = false)
+    sealed record Appear(Window Window, UIElement Root, WindowBackdrop? Backdrop, double Ms, ScaleTransform? Zoom, Func<Point>? Center = null, bool PresenceOnly = false, Frostbar.Core.Shell.Materializing? Grow = null)
     {
         public DisplaySteps Steps { get; } = new();
 
         /// <summary>Its glass fades in even where it could come by its lens (reduced motion).</summary>
         public bool FadeGlass { get; init; }
+
+        /// <summary>Restores Win32 layered alpha to 1 on the first clock step after WPF has committed root.Opacity = 0.</summary>
+        public bool RestoreLayered { get; set; }
     }
 
     /// <summary>Scales <paramref name="root"/> by <paramref name="k"/> about <paramref name="c"/> (its own coordinates).</summary>
@@ -191,9 +193,43 @@ public static class Fades
     static double Clamp01(double v) => v < 0 ? 0 : v > 1 ? 1 : v;
     static readonly List<Appear> Appearing = new();
 
-    /// <summary>Runs <paramref name="begin"/> once WPF has drawn what is pending (a window just shown: its first frame).</summary>
-    static void AfterDrawn(Window w, Action begin) =>
-        w.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => { begin(); Clock(w.Dispatcher).Start(); });
+    static void CancelAppearing(Window w, WindowBackdrop? backdrop)
+    {
+        foreach (var a in Appearing.Where(a => ReferenceEquals(a.Window, w)).ToList())
+        {
+            Appearing.Remove(a);
+            if (a.Backdrop != null) { a.Backdrop.Growing = false; a.Backdrop.Droplets = 0; }
+        }
+        if (backdrop != null) { backdrop.Growing = false; backdrop.Droplets = 0; }
+    }
+
+    /// <summary>
+    /// Runs <paramref name="begin"/> once WPF has drawn what is pending (a window just shown: its first frame). When
+    /// <paramref name="waitRender"/> is true (a reused layered window whose redirection surface holds the previous
+    /// picture until the render thread flushes the new visual tree), waits one CompositionTarget.Rendering pass first.
+    /// </summary>
+    static void AfterDrawn(Window w, Func<bool> begin, bool waitRender = false) =>
+        w.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+        {
+            void Start()
+            {
+                if (!begin()) return;
+                FrameTrace.Note("begin", Stopwatch.GetTimestamp());
+                Clock(w.Dispatcher).Start();
+            }
+            if (!waitRender)
+            {
+                Start();
+                return;
+            }
+            EventHandler? onRender = null;
+            onRender = (_, _) =>
+            {
+                CompositionTarget.Rendering -= onRender;
+                Start();
+            };
+            CompositionTarget.Rendering += onRender;
+        });
 
     /// <summary>One display-paced clock for every layered fade and glide (a thread waiting on DWM's frames while any runs).</summary>
     static FrameClock Clock(Dispatcher ui)
@@ -203,6 +239,7 @@ public static class Fades
         _clock.Tick += _ =>
         {
             long now = Stopwatch.GetTimestamp();
+            double traced = double.NaN; // diagnostics "frame-trace": the first materializing's progress at this step
             foreach (var f in Fading.ToList())
             {
                 if (f.Hwnd == IntPtr.Zero && f.Step == null) continue; // a WPF animation of its own
@@ -223,7 +260,12 @@ public static class Fades
             }
             foreach (var a in Appearing.ToList())
             {
-                if (!a.Window.IsVisible) { Appearing.Remove(a); continue; }
+                if (!a.Window.IsVisible)
+                {
+                    Appearing.Remove(a);
+                    if (a.Backdrop != null) { a.Backdrop.Growing = false; a.Backdrop.Droplets = 0; }
+                    continue;
+                }
                 if (!a.Steps.Begun) continue;
                 double t = a.Steps.Next(a.Ms);
                 double k = Motion.Out(t);
@@ -234,17 +276,29 @@ public static class Fades
                     if (t >= 1) Appearing.Remove(a);
                     continue;
                 }
-                if (a.Center != null)
+                if (a.RestoreLayered)
                 {
+                    a.RestoreLayered = false;
+                    var h = new System.Windows.Interop.WindowInteropHelper(a.Window).Handle;
+                    if (h != IntPtr.Zero) Native.SetLayeredOpacity(h, 1);
+                }
+                if (a.Center != null && a.Grow is { } grow)
+                {
+                    if (double.IsNaN(traced)) traced = t;
                     // Materializing: the glass grows out of its item on a spring and comes first; the content follows.
                     // By its lens where it has one (its presence, eased), else faded as before.
-                    ScaleAbout(a.Root, a.Center(), MaterializeFrom + (1 - MaterializeFrom) * Frostbar.Core.Dock.DockMotion.Spring(t, MaterializeDamping));
+                    ScaleAbout(a.Root, a.Center(), grow.Scale(t));
                     // Its pieces come out as one drop and part as they reach their places (Core's LiquidJoin; set before the
                     // pieces are placed, which the step's end does).
                     if (a.Backdrop != null) a.Backdrop.Droplets = t >= 1 ? 0 : Frostbar.Core.Shell.LiquidJoin.Coming(t);
-                    a.Backdrop?.Appear((float)Math.Min(1, t * 2.6), (float)Frostbar.Core.Shell.LensPresence.Materialize(t));
-                    a.Root.Opacity = Clamp01((t - 0.2) / 0.35);
-                    if (t >= 1) Appearing.Remove(a);
+                    float? lightTurn = t >= 1 ? null : (float)(Frostbar.Core.Shell.LensLook.MaterializeTurn * (1 - Motion.Out(t)));
+                    a.Backdrop?.Appear((float)grow.Glass(t), (float)grow.Presence(t), lightTurn: lightTurn, deferRepaint: t < 1);
+                    a.Root.Opacity = grow.Content(t);
+                    if (t >= 1)
+                    {
+                        Appearing.Remove(a);
+                        if (a.Backdrop != null) a.Backdrop.Growing = false; // its rim's shapes come in
+                    }
                     continue;
                 }
                 a.Root.Opacity = k;
@@ -257,7 +311,14 @@ public static class Fades
                 }
                 if (t >= 1) Appearing.Remove(a);
             }
+            long stepped = Stopwatch.GetTimestamp();
             Stepped?.Invoke();
+            if (FrameTrace.On)
+            {
+                FrameTrace.Note("woke", _clock!.PostedAt, now); // DWM's frame the clock woke on, to this step's start
+                FrameTrace.Note("step", now, stepped, traced);
+                FrameTrace.Note("placed", stepped); // what follows the step (a panel's pieces placed again)
+            }
             if (!Fading.Any(f => f.Hwnd != IntPtr.Zero || f.Step != null) && Gliding.Count == 0 && Appearing.Count == 0) _clock!.Stop();
         };
         return _clock;
@@ -278,7 +339,12 @@ public static class Fades
         w.Top = y + dy;
         var glide = new Glide(w, x + dx, y + dy, x, y, ms, Spring: spring);
         Gliding.Add(glide);
-        AfterDrawn(w, glide.Steps.Begin);
+        AfterDrawn(w, () =>
+        {
+            if (!Gliding.Contains(glide) || !w.IsVisible) return false;
+            glide.Steps.Begin();
+            return true;
+        });
     }
 
     /// <summary>
@@ -292,7 +358,12 @@ public static class Fades
         if (ms <= 0 || dx == 0 && dy == 0 || ReduceMotion.Calms("goBy")) return;
         var glide = new Glide(w, w.Left, w.Top, w.Left + dx, w.Top + dy, ms, Away: true);
         Gliding.Add(glide);
-        AfterDrawn(w, glide.Steps.Begin);
+        AfterDrawn(w, () =>
+        {
+            if (!Gliding.Contains(glide) || !w.IsVisible) return false;
+            glide.Steps.Begin();
+            return true;
+        });
     }
 
     /// <summary>Stops <paramref name="w"/>'s glide where it is (something else moves it now).</summary>
@@ -331,11 +402,36 @@ public static class Fades
 
     /// <summary>
     /// Ends every fade still running at once: called as a menu or panel opens. A menu still fading out slowed the next
-    /// menu's opening (2026-10-12, menus reopened 0.1 s after closing).
+    /// menu's opening (2026-10-12, menus reopened 0.1 s after closing). Returns true if at least one active fade was cut.
     /// </summary>
-    public static void CutShort()
+    public static bool CutShort()
     {
-        foreach (var f in Fading.ToList()) f.Cut();
+        var active = Fading.ToList();
+        foreach (var f in active) f.Cut();
+        return active.Count > 0;
+    }
+
+    /// <summary>
+    /// Cleans up fade state after a reused layered window is hidden: stops animations and restores hit-testing and visual
+    /// opacity without revealing the layered window or repainting the hidden backdrop lens.
+    /// </summary>
+    public static void HideClean(Window w, WindowBackdrop? backdrop)
+    {
+        foreach (var f in Fading.Where(f => ReferenceEquals(f.Window, w)).ToList()) f.Stop();
+        CancelAppearing(w, backdrop);
+        w.IsHitTestVisible = true;
+        TakePresses(w);
+        w.BeginAnimation(UIElement.OpacityProperty, null);
+        w.Opacity = 1;
+        if (w.Content is not UIElement root) return;
+        root.BeginAnimation(UIElement.OpacityProperty, null);
+        root.Opacity = 1;
+        if (root.RenderTransform is ScaleTransform { IsFrozen: false } z)
+        {
+            z.BeginAnimation(ScaleTransform.ScaleXProperty, null);
+            z.BeginAnimation(ScaleTransform.ScaleYProperty, null);
+            z.ScaleX = z.ScaleY = 1;
+        }
     }
 
     /// <summary>
@@ -344,24 +440,10 @@ public static class Fades
     /// </summary>
     public static void Reset(Window w, WindowBackdrop? backdrop)
     {
-        foreach (var f in Fading.Where(f => ReferenceEquals(f.Window, w)).ToList()) f.Stop();
-        Appearing.RemoveAll(a => ReferenceEquals(a.Window, w));
-        w.IsHitTestVisible = true;
-        backdrop?.Appear(1);
-        w.BeginAnimation(UIElement.OpacityProperty, null);
-        w.Opacity = 1;
+        HideClean(w, backdrop);
+        backdrop?.Appear(1, lightTurn: null);
         var hwnd = new System.Windows.Interop.WindowInteropHelper(w).Handle;
         if (w.AllowsTransparency && hwnd != IntPtr.Zero) Native.SetLayeredOpacity(hwnd, 1); // after a layered fade
-        TakePresses(w); // and its presses its own again
-        if (w.Content is not UIElement root) return;
-        root.BeginAnimation(UIElement.OpacityProperty, null);
-        root.Opacity = 1;
-        if (root.RenderTransform is ScaleTransform z)
-        {
-            z.BeginAnimation(ScaleTransform.ScaleXProperty, null);
-            z.BeginAnimation(ScaleTransform.ScaleYProperty, null);
-            z.ScaleX = z.ScaleY = 1;
-        }
     }
 
     /// <summary>
@@ -374,13 +456,22 @@ public static class Fades
     /// </summary>
     /// <param name="zoom">The content's own scale, zoomed in from <see cref="ZoomFrom"/> along (a window's appearing).</param>
     /// <param name="center">
-    /// Materializes instead of fading (a panel of pieces of glass, macOS 27): its content grows from
-    /// <see cref="MaterializeFrom"/> about this point (the content's coordinates, asked at each frame: the window may
-    /// be moved after this call), the plate (its pieces) ahead of the content.
+    /// Materializes instead of fading (a panel of pieces of glass, macOS 27): its content grows about this point (the
+    /// content's coordinates, asked at each frame: the window may be moved after this call) as <paramref name="grow"/>
+    /// has it (Core's Materializing.Panel when none), the plate (its pieces) ahead of the content.
     /// </param>
-    public static void FadeIn(Window w, WindowBackdrop? backdrop, double ms, ScaleTransform? zoom = null, Func<Point>? center = null)
+    public static void FadeIn(Window w, WindowBackdrop? backdrop, double ms, ScaleTransform? zoom = null, Func<Point>? center = null, Frostbar.Core.Shell.Materializing? grow = null)
     {
-        if (ms <= 0 || w.Content is not UIElement root) return;
+        if (center != null) grow ??= Frostbar.Core.Shell.Materializing.Panel;
+        foreach (var f in Fading.Where(f => ReferenceEquals(f.Window, w)).ToList()) f.Stop();
+        CancelAppearing(w, backdrop);
+        w.IsHitTestVisible = true;
+        TakePresses(w);
+        if (ms <= 0 || w.Content is not UIElement root)
+        {
+            Reset(w, backdrop);
+            return;
+        }
         // Reduced motion: it fades in at its size and place (no zoom, nothing growing out of its item).
         if ((zoom != null || center != null) && ReduceMotion.Calms(center != null ? "materialize" : "zoomIn"))
         {
@@ -391,25 +482,30 @@ public static class Fades
             center = null;
         }
         Appearing.RemoveAll(a => ReferenceEquals(a.Window, w));
-        root.BeginAnimation(UIElement.OpacityProperty, null);
-        root.Opacity = 0;
-        // Reduced motion: the glass fades in, not by its lens (its magnification and bend growing in), as it fades out.
+        // Growing out of its item: its rim's shapes come once it has grown (WindowBackdrop.Growing); else as they are.
+        if (backdrop != null) backdrop.Growing = center != null;
         bool fadeGlass = backdrop?.Presents == true && ReduceMotion.Calms("presence");
         backdrop?.Appear(0, fade: fadeGlass); // by its lens: whole, its presence at 0 (what is behind as it is); else faded out
-        if (zoom != null) zoom.ScaleX = zoom.ScaleY = ZoomFrom;
-        if (center != null) ScaleAbout(root, center(), MaterializeFrom);
-        // A layered window shown again shows what WPF drew last until it draws again: unseen until then (and its
-        // content at 0 from the first frame it draws).
         IntPtr Layered() => w.AllowsTransparency ? new System.Windows.Interop.WindowInteropHelper(w).Handle : IntPtr.Zero;
-        if (Layered() is var hidden && hidden != IntPtr.Zero) Native.SetLayeredOpacity(hidden, 0);
-        var appear = new Appear(w, root, backdrop, ms, zoom, center) { FadeGlass = fadeGlass };
-        Appearing.Add(appear);
+        var initialHwnd = Layered();
+        bool reused = initialHwnd != IntPtr.Zero;
+
+        root.BeginAnimation(UIElement.OpacityProperty, null);
+        root.Opacity = 0;
+        if (zoom != null) zoom.ScaleX = zoom.ScaleY = ZoomFrom;
+        if (center != null) ScaleAbout(root, center(), grow!.From);
+        // A layered window shown again shows what WPF drew last until it draws again: keep layered alpha at 0
+        // until the first clock step after WPF has rendered root.Opacity = 0.
+        if (initialHwnd != IntPtr.Zero) Native.SetLayeredOpacity(initialHwnd, 0);
+        var appearRoot = new Appear(w, root, backdrop, ms, zoom, center, Grow: grow) { FadeGlass = fadeGlass, RestoreLayered = reused };
+        Appearing.Add(appearRoot);
         AfterDrawn(w, () =>
         {
-            if (Layered() is var h && h != IntPtr.Zero) Native.SetLayeredOpacity(h, 1);
-            if (center != null) ScaleAbout(root, center(), MaterializeFrom); // where the window stands now
-            appear.Steps.Begin();
-        });
+            if (!Appearing.Contains(appearRoot) || !w.IsVisible) return false;
+            if (center != null) ScaleAbout(root, center(), grow!.From); // where the window stands now
+            appearRoot.Steps.Begin();
+            return true;
+        }, waitRender: reused);
     }
 
     /// <summary>
@@ -425,7 +521,12 @@ public static class Fades
         backdrop.Appear(0);
         var appear = new Appear(w, root, backdrop, ms, null, PresenceOnly: true);
         Appearing.Add(appear);
-        AfterDrawn(w, appear.Steps.Begin);
+        AfterDrawn(w, () =>
+        {
+            if (!Appearing.Contains(appear) || !w.IsVisible) return false;
+            appear.Steps.Begin();
+            return true;
+        });
     }
 
     /// <summary>
@@ -435,7 +536,8 @@ public static class Fades
     /// </summary>
     public static void Dematerialize(Window w, WindowBackdrop backdrop, Func<Point> center, double ms, Action done)
     {
-        Appearing.RemoveAll(a => ReferenceEquals(a.Window, w));
+        foreach (var f in Fading.Where(f => ReferenceEquals(f.Window, w)).ToList()) f.Stop();
+        CancelAppearing(w, backdrop);
         if (ms <= 0 || !w.IsVisible || w.Content is not UIElement root) { done(); return; }
         w.IsHitTestVisible = false;
         PassPresses(w);
@@ -447,9 +549,14 @@ public static class Fades
             finished = true;
             if (fade != null) Fading.Remove(fade);
             done();
+            if (!w.IsVisible) { backdrop.Growing = false; backdrop.Droplets = 0; }
         }
         double opacity0 = root.Opacity;
+        double scale0 = root.RenderTransform is ScaleTransform st && double.IsFinite(st.ScaleX) ? st.ScaleX : 1.0;
         bool still = ReduceMotion.Calms("dematerialize"); // reduced motion: it fades where it is, its glass with it
+        // Drawn in: its rim's shapes not made again at each step (WindowBackdrop.Growing). Fading where it is, they stay
+        // and fade with it (they went at its first frame: 2026-11-21 review).
+        if (!still) backdrop.Growing = true;
         fade = new Fade(w, IntPtr.Zero, Stopwatch.GetTimestamp(), ms, Finish, Cut: () =>
         {
             if (finished) return;
@@ -470,7 +577,7 @@ public static class Fades
             }
             double s = t * t; // drawn in, faster as it goes
             backdrop.Droplets = Frostbar.Core.Shell.LiquidJoin.Going(t); // its pieces run together again as they are drawn in
-            ScaleAbout(root, center(), 1 - (1 - MaterializeFrom) * s);
+            ScaleAbout(root, center(), scale0 + (MaterializeFrom - scale0) * s);
             root.Opacity = opacity0 * (1 - Clamp01(t / 0.45));
             backdrop.Appear((float)Frostbar.Core.Shell.LensPresence.Dematerialize(t)); // the glass after the content: by its lens where it has one
         });

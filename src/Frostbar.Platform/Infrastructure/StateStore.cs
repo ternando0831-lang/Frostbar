@@ -24,28 +24,31 @@ public sealed class StateStore(string path)
     /// "hidden by us" away, and the taskbar stayed hidden at the quit (2026-11-06 review). A file that is not JSON (cut
     /// short) is kept beside it as state.json.bad, and the state starts fresh.
     /// </summary>
-    bool TryLoad(out ShellState state)
+    public bool TryLoad(out ShellState state)
     {
-        for (int attempt = 0; attempt < 10; attempt++)
+        lock (_gate)
         {
-            try
+            for (int attempt = 0; attempt < 10; attempt++)
             {
-                if (!File.Exists(path)) { state = new ShellState(); return true; }
-                using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
-                state = JsonSerializer.Deserialize(fs, ShellStateJson.Default.ShellState) ?? new ShellState();
-                return true;
+                try
+                {
+                    if (!File.Exists(path)) { state = new ShellState(); return true; }
+                    using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                    state = JsonSerializer.Deserialize(fs, ShellStateJson.Default.ShellState) ?? new ShellState();
+                    return true;
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { Thread.Sleep(20); }
+                catch (JsonException ex)
+                {
+                    Log.Warn("state.json unreadable, starting fresh (kept as state.json.bad)", ex);
+                    try { File.Copy(path, path + ".bad", overwrite: true); } catch (Exception copy) when (copy is IOException or UnauthorizedAccessException) { }
+                    state = new ShellState();
+                    return true;
+                }
             }
-            catch (IOException) { Thread.Sleep(20); }
-            catch (JsonException ex)
-            {
-                Log.Warn("state.json unreadable, starting fresh (kept as state.json.bad)", ex);
-                try { File.Copy(path, path + ".bad", overwrite: true); } catch (Exception copy) when (copy is IOException or UnauthorizedAccessException) { }
-                state = new ShellState();
-                return true;
-            }
+            state = new ShellState();
+            return false;
         }
-        state = new ShellState();
-        return false;
     }
 
     public void Save(ShellState s)

@@ -4,6 +4,7 @@ using Frostbar.Core.AppGrid;
 using Frostbar.Core.Dock;
 using Frostbar.Platform.Input;
 using Frostbar.Platform.Interop;
+using Frostbar.Platform.Shell;
 using MenuItem = Frostbar.Core.Menus.MenuItem;
 
 namespace Frostbar.App.Menus;
@@ -42,12 +43,13 @@ public sealed class PopupMenuSession
         Common.Fades.CutShort();
         _panel = panel;
         _shields.Show(_barRect());
-        panel.Left = -32000; // measured off-screen first
-        panel.Top = -32000;
+        var desired = panel.MeasureDesired();
+        (panel.Left, panel.Top) = Beside(edge, anchor, desired.Width, desired.Height, screen);
         panel.FadeIn(); // before it shows (Fades.FadeIn)
         panel.Show();
         panel.UpdateLayout();
-        (panel.Left, panel.Top) = Beside(edge, anchor, panel.ActualWidth, panel.ActualHeight, screen);
+        if (Math.Abs(panel.ActualWidth - desired.Width) > 0.5 || Math.Abs(panel.ActualHeight - desired.Height) > 0.5)
+            (panel.Left, panel.Top) = Beside(edge, anchor, panel.ActualWidth, panel.ActualHeight, screen);
         foreach (var hwnd in new[] { panel.BackdropHandle, panel.Handle })
             if (hwnd != IntPtr.Zero) Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         panel.Rise(edge); // a stack comes out of the Dock
@@ -81,16 +83,16 @@ public sealed class PopupMenuSession
     /// bottom, beside it on a side (<see cref="DockFrame.Beside"/>).
     /// </summary>
     public void ShowBeside(MenuPopup popup, DockEdge edge, Rect anchor, Rect screen, Action<MenuItem> run) =>
-        Show(popup, (w, h) => Beside(edge, anchor, w, h, screen), run);
+        Show(popup, screen, (w, h) => Beside(edge, anchor, w, h, screen), run);
 
     /// <summary>
     /// Shows the menu at the pointer, <paramref name="at"/> (DIPs on the screen: the app grid's right-click menus), as
     /// macOS's context menus: its top left corner there, turned to the left or upwards to stay on <paramref name="screen"/>.
     /// </summary>
     public void ShowAt(MenuPopup popup, Point at, Rect screen, Action<MenuItem> run) =>
-        Show(popup, (w, h) => GridMenu.At(at.X, at.Y, w, h, new Box(screen.X, screen.Y, screen.Width, screen.Height)), run);
+        Show(popup, screen, (w, h) => GridMenu.At(at.X, at.Y, w, h, new Box(screen.X, screen.Y, screen.Width, screen.Height)), run);
 
-    void Show(MenuPopup popup, Func<double, double, (double, double)> place, Action<MenuItem> run)
+    void Show(MenuPopup popup, Rect screen, Func<double, double, (double, double)> place, Action<MenuItem> run)
     {
         Opening?.Invoke();
         Close(fade: false); // another menu in its place: at once, as the menu bar switches menus
@@ -100,8 +102,18 @@ public sealed class PopupMenuSession
         popup.Hovered += i => popup.SetHighlight(i);
         popup.Clicked += Activate;
         _shields.Show(_barRect());
-        popup.ShowAt(-32000, -32000, double.MaxValue); // measure off-screen first
-        (popup.Left, popup.Top) = place(popup.ActualWidth, popup.ActualHeight);
+        double maxHeight = screen.Height;
+        if (maxHeight <= 0 || double.IsInfinity(maxHeight))
+        {
+            var mon = Monitors.Primary();
+            maxHeight = mon.Work.Height / mon.Scale;
+        }
+        double room = Math.Max(Menus.MenuPopup.RowHeight * 4, maxHeight - 4);
+        var desired = popup.MeasureDesired(room);
+        var (x, y) = place(desired.Width, desired.Height);
+        popup.ShowAt(x, y, double.MaxValue, y + room + 4);
+        if (Math.Abs(popup.ActualWidth - desired.Width) > 0.5 || Math.Abs(popup.ActualHeight - desired.Height) > 0.5)
+            (popup.Left, popup.Top) = place(popup.ActualWidth, popup.ActualHeight);
         foreach (var hwnd in new[] { popup.BackdropHandle, popup.Handle })
             if (hwnd != IntPtr.Zero) Native.SetWindowPos(hwnd, Native.HWND_TOPMOST, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOACTIVATE);
         void K(uint vk, Action a) { if (_hotkeys.Register(0, vk, a) is int id) _keys.Add(id); }
@@ -139,10 +151,13 @@ public sealed class PopupMenuSession
 
     public void Close() => Close(fade: true);
 
+    /// <summary>Closes any open popup or panel immediately without a fade-out animation. Returns true if one was open.</summary>
+    public bool CloseImmediately() => Close(fade: false);
+
     /// <param name="fade">Fade out as macOS menus do (false: at once).</param>
-    void Close(bool fade)
+    bool Close(bool fade)
     {
-        if (_popup == null && _panel == null) return;
+        if (_popup == null && _panel == null) return false;
         foreach (var id in _keys) _hotkeys.Unregister(id);
         _keys.Clear();
         if (_popup != null) { if (fade) _popup.CloseFading(); else _popup.Close(); }
@@ -152,6 +167,7 @@ public sealed class PopupMenuSession
         _choosing = false;
         _shields.Hide();
         Closed?.Invoke();
+        return true;
     }
 
     /// <summary>Closed for good with its owner (the Dock or the app grid made again): its click shields too.</summary>

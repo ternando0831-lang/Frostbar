@@ -19,6 +19,9 @@ public abstract class PanelView : StackPanel
 {
     bool _listening, _detached;
 
+    /// <summary>True once the view has been detached or unloaded; async continuations bail out when set.</summary>
+    protected bool Detached => _detached || !IsLoaded;
+
     protected PanelView()
     {
         Loaded += (_, _) =>
@@ -54,9 +57,9 @@ public abstract class PanelView : StackPanel
         _waiting = true;
         Dispatcher.BeginInvoke(async () =>
         {
-            while (Mouse.LeftButton == MouseButtonState.Pressed && IsLoaded) await Task.Delay(100);
+            while (Mouse.LeftButton == MouseButtonState.Pressed && !Detached) await Task.Delay(100);
             _waiting = false;
-            if (IsLoaded) Show();
+            if (!Detached) Show();
         });
         return true;
     }
@@ -357,6 +360,7 @@ public sealed class WifiView : PanelView
         Show();
         var result = await _wifi.ConnectAsync(n.Ssid, null);
         _joining = null;
+        if (Detached) return;
         // No saved profile (or a changed password): ask, as macOS does, in a window that can take the typing.
         if (result == Windows.Devices.WiFi.WiFiConnectionStatus.InvalidCredential && n.Secured)
         {
@@ -464,6 +468,7 @@ public sealed class BluetoothView : PanelView
         bool connect = !d.Connected;
         _failed = null;
         if (!await _bt.SetConnectedAsync(d, connect)) _failed = (d.Name, connect);
+        if (Detached) return;
         Show();
     }
 }
@@ -563,7 +568,7 @@ public sealed class FocusView : PanelView
     void Later()
     {
         Show();
-        Dispatcher.BeginInvoke(async () => { await Task.Delay(400); Show(); });
+        Dispatcher.BeginInvoke(async () => { await Task.Delay(400); if (Detached) return; Show(); });
     }
 }
 

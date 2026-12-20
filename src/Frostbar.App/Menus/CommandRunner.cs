@@ -65,6 +65,9 @@ public sealed class CommandRunner
     /// </summary>
     public Func<string, IntPtr>? RunningWindow { get; set; }
 
+    /// <summary>Minimizes a window into the Dock by the genie (2026-11-28); false when there is none for it. Set by the shell.</summary>
+    public Func<IntPtr, bool>? MinimizeAnimated { get; set; }
+
     /// <summary>
     /// A command of the shell's own on the app in front (the input menu's mode, layout and emoji): false, and why in
     /// <see cref="LastResult"/>, when a spec's shell may not act on that app (<see cref="SpecGuard"/>).
@@ -114,6 +117,11 @@ public sealed class CommandRunner
         if (front == null || item.Action.Keys is not { } keys) { LastResult = "no front app"; return; }
         if (front.IsDesktop && item.Id == "new-window") { FileManager.NewWindow(); LastResult = "launched " + FileManager.Current; return; }
         if (front.Elevated) { LastResult = "elevated: not sent"; return; }
+        if (!DesktopSwitchRules.CanActOnFront(front.IsDesktop, front.IsDesktop ? Presence.Here : VirtualDesktops.PresenceOf(front.Hwnd)))
+        {
+            LastResult = "front app is on another desktop";
+            return;
+        }
         if (!InFront(front))
         {
             WindowActions.ForceForeground(front.Hwnd);
@@ -158,6 +166,7 @@ public sealed class CommandRunner
         if (front == null) { LastResult = "no front app"; return; }
         var target = TargetWindow(front);
         if (target == IntPtr.Zero) { LastResult = "no window"; return; }
+        if (VirtualDesktops.PresenceOf(target) != Presence.Here) { LastResult = "target window is on another desktop"; return; }
         // As the menu disables them (a shortcut has no menu): an elevated app's windows refuse all but Minimize (UIPI).
         if (front.Elevated && !WindowOps.ReachesElevated(op)) { LastResult = "elevated: not done"; return; }
         Tiles.KeepOnly(w => Native.IsWindow(new IntPtr(w)));
@@ -170,7 +179,7 @@ public sealed class CommandRunner
         }
         switch (op)
         {
-            case WindowOps.Minimize: WindowActions.Minimize(target); break;
+            case WindowOps.Minimize: if (MinimizeAnimated?.Invoke(target) != true) WindowActions.Minimize(target); break;
             case WindowOps.Zoom: WindowActions.ToggleZoom(target); break;
             case WindowOps.ReturnFrame:
                 if (Tiles.Take(target.ToInt64()) is not { } kept) { LastResult = "nothing kept"; return; }
@@ -184,6 +193,11 @@ public sealed class CommandRunner
     void AppOp(FrontWindow? front, string op)
     {
         if (front == null) { LastResult = "no front app"; return; }
+        if (op != AppOps.ShowAll && !DesktopSwitchRules.CanActOnFront(front.IsDesktop, front.IsDesktop ? Presence.Here : VirtualDesktops.PresenceOf(front.Hwnd)))
+        {
+            LastResult = "front app is on another desktop";
+            return;
+        }
         switch (op)
         {
             case AppOps.About: _dialogs.AboutApp(front); break;
@@ -198,8 +212,10 @@ public sealed class CommandRunner
                     && (OnlyAppsIn is not { } only || SpecGuard.Allows(only, Native.ProcessPath(Native.AppOrWindowProcessId(h)), isDesktop: false)))));
                 break;
             case AppOps.ShowAll:
-                foreach (var h in _hidden.Where(Native.IsWindow)) WindowActions.Restore(h); // an administrator's too
+                var (restore, keep) = DesktopSwitchRules.PartitionHidden(_hidden, Native.IsWindow, VirtualDesktops.PresenceOf);
+                foreach (var h in restore) WindowActions.Restore(h); // an administrator's too
                 _hidden.Clear();
+                _hidden.AddRange(keep);
                 break;
             case AppOps.Quit:
                 // Explorer: close its folder windows only, never the desktop or the taskbar.

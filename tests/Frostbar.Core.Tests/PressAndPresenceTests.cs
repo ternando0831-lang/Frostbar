@@ -307,6 +307,28 @@ public sealed class LaunchTests
         Assert.Equal(LaunchDecision.None, LaunchPlan.Decide(running, LaunchKind.Uri));
         Assert.Equal(LaunchDecision.None, LaunchPlan.Decide(kept, LaunchKind.Folder));
         Assert.Equal(new LaunchDecision(false, true, false), LaunchPlan.Decide(null, LaunchKind.Program, bounce: false));
+
+        // Running only on another virtual desktop: launch on this desktop with cross-desktop space transition armed (no BringForward, no 10 s single-instance bounce).
+        var awayOnly = App("pin:c", "C", @"C:\c\c.lnk", W(2, "C", @"C:\c\c.exe") with { Elsewhere = true });
+        Assert.Equal(new LaunchDecision(false, false, false, ArmCrossDesktop: true), LaunchPlan.Decide(awayOnly, LaunchKind.AppsFolder));
+        Assert.Equal(new LaunchDecision(false, false, false, ArmCrossDesktop: true), LaunchPlan.Decide(awayOnly, LaunchKind.Shortcut));
+        Assert.Equal(new LaunchDecision(false, false, false, ArmCrossDesktop: true), LaunchPlan.Decide(awayOnly, LaunchKind.Program));
+        Assert.Equal(LaunchDecision.None, LaunchPlan.Decide(awayOnly, LaunchKind.Document));
+        // Running on both another desktop and this desktop: bring this desktop's window forward.
+        var hereAndAway = App("pin:c", "C", @"C:\c\c.lnk", W(2, "C", @"C:\c\c.exe") with { Elsewhere = true }, W(3, "C", @"C:\c\c.exe"));
+        Assert.Equal(new LaunchDecision(false, false, true), LaunchPlan.Decide(hereAndAway, LaunchKind.AppsFolder));
+    }
+
+    [Fact]
+    public void Unpinned_catalog_apps_launch_via_AppsFolder_instead_of_WindowsApps_exe()
+    {
+        const string aumid = "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App";
+        const string winAppsExe = @"C:\Program Files\WindowsApps\Microsoft.WindowsCalculator\CalculatorApp.exe";
+        Assert.Equal(@"shell:AppsFolder\" + aumid, LaunchTargets.ResolveTarget(pinned: false, aumid, isCatalogEntry: true, winAppsExe, winAppsExe));
+        // Pinned items keep their configured launch target.
+        Assert.Equal(@"C:\pins\calc.lnk", LaunchTargets.ResolveTarget(pinned: true, aumid, isCatalogEntry: true, @"C:\pins\calc.lnk", winAppsExe));
+        // Non-catalog Win32 apps fall back to launch target or exe path.
+        Assert.Equal(@"C:\tools\app.exe", LaunchTargets.ResolveTarget(pinned: false, "app.id", isCatalogEntry: false, null, @"C:\tools\app.exe"));
     }
 }
 

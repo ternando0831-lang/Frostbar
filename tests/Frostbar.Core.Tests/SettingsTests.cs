@@ -312,6 +312,74 @@ public sealed class SettingsTests : IDisposable
         Assert.Empty(read.Fixes);
     }
 
+    /// <summary>The place for every icon (the page's "All Icons" row) survives a start, and one it does not know is the bar.</summary>
+    [Theory]
+    [MemberData(nameof(TrayPlaceNames))]
+    public void Every_place_for_all_tray_icons_survives_a_start(string place)
+    {
+        var s = new AppSettings();
+        s.MenuBar.TrayIconsDefault = place;
+        SettingsStore.Save(File_, s);
+        var read = SettingsStore.Load(File_);
+        Assert.Equal(place, read.Settings.MenuBar.TrayIconsDefault);
+        Assert.Empty(read.Fixes);
+    }
+
+    [Fact]
+    public void Settings_from_before_the_all_icons_row_put_every_icon_on_the_bar()
+    {
+        File.WriteAllText(File_, """{ "schemaVersion": 4, "menuBar": { "trayIcons": { "exe:a.exe:1": "overflow" } } }""");
+        var read = SettingsStore.Load(File_);
+        Assert.Equal("bar", read.Settings.MenuBar.TrayIconsDefault);
+        Assert.Equal(TrayPlace.Bar, TrayPlaces.Of(read.Settings.MenuBar.TrayIcons, "exe:b.exe:1", read.Settings.MenuBar.TrayIconsDefault));
+        File.WriteAllText(File_, """{ "schemaVersion": 4, "menuBar": { "trayIconsDefault": "attic" } }""");
+        read = SettingsStore.Load(File_);
+        Assert.Equal("bar", read.Settings.MenuBar.TrayIconsDefault);
+        Assert.Contains(read.Fixes, f => f.StartsWith("menuBar.trayIconsDefault"));
+    }
+
+    [Fact]
+    public void An_icon_goes_where_it_was_put_else_where_every_icon_goes()
+    {
+        var chosen = new Dictionary<string, string> { ["a"] = "hidden" };
+        Assert.Equal(TrayPlace.Hidden, TrayPlaces.Of(chosen, "a", "overflow"));
+        Assert.Equal(TrayPlace.Overflow, TrayPlaces.Of(chosen, "new", "overflow"));
+        Assert.Equal(TrayPlace.Bar, TrayPlaces.Of(chosen, "new", "bar"));
+    }
+
+    [Fact]
+    public void One_icon_put_where_every_icon_goes_keeps_no_entry_of_its_own()
+    {
+        var chosen = new Dictionary<string, string>();
+        TrayPlaces.Put(chosen, "a", TrayPlace.Bar, "overflow"); // away from every icon: written, even the bar
+        Assert.Equal("bar", chosen["a"]);
+        TrayPlaces.Put(chosen, "a", TrayPlace.Overflow, "overflow"); // back with every icon: it follows the row again
+        Assert.Empty(chosen);
+    }
+
+    [Fact]
+    public void All_icons_put_somewhere_drop_each_icons_own_place()
+    {
+        var chosen = new Dictionary<string, string> { ["a"] = "hidden", ["gone"] = "bar" };
+        string every = TrayPlaces.PutAll(chosen, TrayPlace.Overflow);
+        Assert.Equal("overflow", every);
+        Assert.Empty(chosen);
+        Assert.Equal(TrayPlace.Overflow, TrayPlaces.Of(chosen, "a", every));
+    }
+
+    [Fact]
+    public void The_all_icons_row_shows_a_place_only_while_each_listed_icon_is_there()
+    {
+        var chosen = new Dictionary<string, string>();
+        Assert.Equal(TrayPlace.Overflow, TrayPlaces.Common(chosen, ["a", "b"], "overflow"));
+        chosen["b"] = "hidden";
+        Assert.Null(TrayPlaces.Common(chosen, ["a", "b"], "overflow"));
+        // Each listed icon put in the » panel one by one: new icons still go on the bar, so the row shows none.
+        Assert.Null(TrayPlaces.Common(new Dictionary<string, string> { ["a"] = "overflow", ["b"] = "overflow" }, ["a", "b"], "bar"));
+        // An icon not running now keeps its own place without changing the row.
+        Assert.Equal(TrayPlace.Bar, TrayPlaces.Common(new Dictionary<string, string> { ["gone"] = "hidden" }, ["a"], "bar"));
+    }
+
     public static TheoryData<string> DockPositionNames => new(SettingsValidator.DockPositions);
 
     /// <summary>Every edge the Dock's page offers survives a start, and is the edge the Dock stands on (stage 7).</summary>

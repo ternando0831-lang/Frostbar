@@ -6,7 +6,8 @@ namespace Frostbar.Core.Tests;
 public class MotionTableTests
 {
     static readonly (string Name, Func<double, double> Curve)[] Curves =
-        [("Out", MotionTable.Out), ("In", MotionTable.In), ("InOut", MotionTable.InOut), ("Smooth", MotionTable.Smooth), ("SineInOut", MotionTable.SineInOut)];
+        [("Out", MotionTable.Out), ("In", MotionTable.In), ("InOut", MotionTable.InOut), ("Smooth", MotionTable.Smooth), ("SineInOut", MotionTable.SineInOut),
+         ("GenieOut", MotionTable.GenieOut), ("GenieIn", MotionTable.GenieIn)];
 
     [Fact]
     public void EachCurveRunsFromZeroToOneAndNeverBack()
@@ -37,6 +38,10 @@ public class MotionTableTests
         Assert.True(MotionTable.SineInOut(0.1) < 0.1 && MotionTable.SineInOut(0.9) > 0.9);
         foreach (var c in new Func<double, double>[] { MotionTable.InOut, MotionTable.Smooth, MotionTable.SineInOut })
             Assert.Equal(0.5, c(0.5), 9); // symmetric about the middle
+        // The genie: out of the Dock quick at first; into it moving at once (not still at first), quickest at the end.
+        Assert.True(MotionTable.GenieOut(0.1) > 0.15);
+        Assert.True(MotionTable.GenieIn(0.1) > 0.05 && MotionTable.GenieIn(0.1) < 0.1);
+        Assert.True(MotionTable.GenieIn(1) - MotionTable.GenieIn(0.9) > MotionTable.GenieIn(0.1));
     }
 
     /// <summary>

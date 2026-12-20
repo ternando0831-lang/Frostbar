@@ -93,15 +93,47 @@ public sealed partial class SettingsWindow : Window
     /// <summary>Words a section is found by without showing them (Core's, shared with the search).</summary>
     static IReadOnlyDictionary<string, string[]> AlsoFoundBy => ShellSettingsPages.AlsoFoundBy;
 
+    sealed class PageSlot
+    {
+        public readonly ScrollViewer Scroll;
+        public readonly StackPanel Page;
+        public readonly TranslateTransform Slide = new();
+        public readonly RectangleGeometry Clip = new();
+
+        public PageSlot(double topInset, Func<bool> animate)
+        {
+            Page = new StackPanel { Margin = new Thickness(20, topInset, 20, 24) }; // its top under the toolbar
+            Scroll = new ScrollViewer
+            {
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                Content = Page,
+                Focusable = false,
+                RenderTransform = Slide,
+                Clip = Clip,
+            };
+            MacScrollBar.Apply(Scroll, animate, barTop: topInset); // the bar below the toolbar (macOS's)
+            SmoothScroll.Attach(Scroll, animate);
+            Scroll.SizeChanged += (_, _) => Clip.Rect = new Rect(0, topInset, Scroll.ActualWidth, Math.Max(0, Scroll.ActualHeight - topInset));
+        }
+    }
+
     readonly ISettingsHost _host;
     readonly AppSettings _settings;
     readonly Strings _s;
     ThemeSnapshot _t;
-    Brush _text = Brushes.Black, _dim = Brushes.Gray, _card = Brushes.White, _line = Brushes.LightGray, _accent = Brushes.DodgerBlue, _hover = Brushes.Transparent;
+    Brush _text = Brushes.Black, _dim = Brushes.Gray, _card = Brushes.White, _line = Brushes.LightGray, _accent = Brushes.DodgerBlue, _hover = Brushes.Transparent, _sideHover = Brushes.Transparent;
+    Brush _cardEdgeBrush = Brushes.Transparent;
+    double _cardEdgeWidth;
     readonly StackPanel _sidebar = new() { Margin = new Thickness(10, 0, 10, 10) };
     // The sections scroll under the search field when the window is too short for them (stage 4: 17 sections).
     readonly ScrollViewer _sideScroll;
-    readonly StackPanel _page = new() { Margin = new Thickness(20, ToolbarHeight, 20, 24) }; // its top under the toolbar
+    readonly PageSlot _slotA, _slotB;
+    PageSlot _active, _outgoing;
+    ScrollViewer _scroll => _active.Scroll;
+    StackPanel _page => _active.Page;
+    readonly StackPanel _indexPage = new();
+    StackPanel? _buildTarget;
     readonly TextBlock _title = new() { FontSize = 15, FontWeight = FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(20, 0, 20, 0) };
     // The toolbar's ‹ › (System Settings' back and forward through the pages seen; 2026-10-22). Before, only a sub-page
     // had an arrow, back to its parent.
@@ -113,17 +145,12 @@ public sealed partial class SettingsWindow : Window
     /// <summary>The toolbar's height: the page scrolls under it, into its bar.</summary>
     const double ToolbarHeight = 52;
     readonly Border _header = new() { Height = ToolbarHeight, Background = Brushes.Transparent, VerticalAlignment = VerticalAlignment.Top };
-    // macOS 27's uniform toolbar: a bar under the controls once the page scrolls under them, its edge clear, the page
-    // diffused in it, how much by the glass slider (MacStories' review and its picture of Photos; "no more progressive blur
-    // for scroll edges in System Settings", 2026-11-01). The page faded out at the toolbar's top until then (macOS 26's edge).
-    const double BandBlur = 16, BandFadeBy = 8;
+    // macOS 27's uniform toolbar: a frosted bar over the window's DWM Acrylic once the page scrolls under it, fading in
+    // over BandFadeBy DIPs with a hairline divider below (avoids per-frame live VisualBrush + BlurEffect cost).
+    const double BandFadeBy = 8;
     readonly Grid _band = new() { Height = ToolbarHeight, VerticalAlignment = VerticalAlignment.Top, ClipToBounds = true, IsHitTestVisible = false, Visibility = Visibility.Collapsed };
     readonly Border _bandTint = new() { BorderThickness = new Thickness(0, 0, 0, 1) };
-    readonly System.Windows.Shapes.Rectangle _bandPicture = new()
-    {
-        VerticalAlignment = VerticalAlignment.Top, Height = ToolbarHeight + 2 * BandBlur, Margin = new Thickness(20, -BandBlur, 20, 0),
-        Effect = new System.Windows.Media.Effects.BlurEffect { Radius = BandBlur, RenderingBias = System.Windows.Media.Effects.RenderingBias.Performance },
-    };
+    readonly Border _bandSheen = new() { Height = 18, VerticalAlignment = VerticalAlignment.Top, IsHitTestVisible = false };
     /// <summary>The toolbar's bar as shown, 0 to 1 (diagnostics: 0 at the page's top).</summary>
     public double BandOpacity => _band.Visibility == Visibility.Visible ? _band.Opacity : 0;
     // The glass sidebar's sheen from its top.
@@ -142,7 +169,6 @@ public sealed partial class SettingsWindow : Window
     readonly List<string> _history = new();
     int _at = -1;
     bool _travelling;
-    readonly ScrollViewer _scroll;
     readonly Border _sidebarBack = new(), _pane = new();
     readonly Dictionary<string, Border> _items = new();
     // The search at the top of the sidebar (System Settings' search field).
@@ -173,9 +199,18 @@ public sealed partial class SettingsWindow : Window
     public string Query => _query;
     public IReadOnlyList<Border> Found => _found;
     /// <summary>The page's controls by setting (diagnostics: the specs click and drag them).</summary>
-    public Dictionary<string, FrameworkElement> Controls { get; } = new();
-    public Ellipse CloseButton { get; } = Light(Color.FromRgb(0xFF, 0x5F, 0x57));
-    public Ellipse ZoomButton { get; } = Light(Color.FromRgb(0x28, 0xC8, 0x40));
+    public Dictionary<string, FrameworkElement> Controls { get; private set; } = new();
+    public Ellipse CloseButton { get; } = Light(CloseColor);
+    public Ellipse ZoomButton { get; } = Light(ZoomColor);
+    static readonly Color CloseColor = Color.FromRgb(0xFF, 0x5F, 0x57), MinimizeColor = Color.FromRgb(0xFE, 0xBC, 0x2E), ZoomColor = Color.FromRgb(0x28, 0xC8, 0x40);
+    readonly Ellipse _minimizeButton = Light(MinimizeColor);
+    readonly System.Windows.Shapes.Path _closeGlyph = LightGlyph("M3.5,3.5 L8.5,8.5 M8.5,3.5 L3.5,8.5", Color.FromArgb(0xC8, 0x4D, 0x00, 0x00));
+    readonly System.Windows.Shapes.Path _minimizeGlyph = LightGlyph("M3,6 H9", Color.FromArgb(0xC8, 0x73, 0x42, 0x00));
+    readonly System.Windows.Shapes.Path _zoomGlyph = LightGlyph("M6,3 V9 M3,6 H9", Color.FromArgb(0xC8, 0x00, 0x52, 0x00));
+    readonly StackPanel _lights = new() { Orientation = Orientation.Horizontal, Background = Brushes.Transparent, Margin = new Thickness(18, 18, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+    double _bandStretch;
+    readonly TranslateTransform _titleSlide = new();
+    const double PageSlideDip = 18;
 
     /// <summary>The size it had when last closed, while the shell runs (E4): it opens so again.</summary>
     static Size? _lastSize;
@@ -210,27 +245,27 @@ public sealed partial class SettingsWindow : Window
     /// <summary>Back through the pages seen, or a sub-page opened by itself (the search) to its parent.</summary>
     void GoBack()
     {
-        if (_at > 0) Travel(_at - 1);
+        if (_at > 0) Travel(_at - 1, -1);
         else if (SubPages.TryGetValue(Page, out var parent))
         {
             // A sub-page opened by itself (the search, Windows' page it takes the place of): its parent goes before it,
             // so › comes back to it. Added after it, ‹ on the parent went back to the sub-page (the Gemini review, 2026-10-22).
             int at = Math.Max(0, _at);
             _history.Insert(at, parent);
-            Travel(at);
+            Travel(at, -1);
         }
     }
 
     void GoForward()
     {
-        if (CanGoForward) Travel(_at + 1);
+        if (CanGoForward) Travel(_at + 1, 1);
     }
 
-    void Travel(int to)
+    void Travel(int to, int slideDir)
     {
         _at = to;
         _travelling = true;
-        try { Show(_history[to]); }
+        try { Show(_history[to], slideDir); }
         finally { _travelling = false; }
         Arrows();
     }
@@ -301,18 +336,22 @@ public sealed partial class SettingsWindow : Window
         side.Children.Add(_sideScroll);
         _sidebarBack.Child = side;
         root.Children.Add(EdgeSidebar());
-        var lights = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(18, 18, 0, 0), HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
+        CloseButton.MouseLeftButtonDown += (_, e) => e.Handled = true;
         CloseButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; Close(); };
-        var minimize = Light(Color.FromRgb(0xFE, 0xBC, 0x2E));
-        minimize.MouseLeftButtonUp += (_, e) => { e.Handled = true; WindowState = WindowState.Minimized; };
+        _minimizeButton.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        _minimizeButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; WindowState = WindowState.Minimized; };
         // The window takes another size (macOS 27's System Settings: E4, 2026-10-19; it kept one size): its edges, and the
         // green light filling the work area and back.
-        var zoom = ZoomButton;
-        zoom.MouseLeftButtonUp += (_, e) => { e.Handled = true; ToggleZoom(); };
-        lights.Children.Add(CloseButton);
-        lights.Children.Add(minimize);
-        lights.Children.Add(zoom);
-        root.Children.Add(lights);
+        ZoomButton.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        ZoomButton.MouseLeftButtonUp += (_, e) => { e.Handled = true; ToggleZoom(); };
+        _lights.Children.Add(LightSlot(CloseButton, _closeGlyph));
+        _lights.Children.Add(LightSlot(_minimizeButton, _minimizeGlyph));
+        _lights.Children.Add(LightSlot(ZoomButton, _zoomGlyph));
+        _lights.MouseEnter += (_, _) => PaintLights();
+        _lights.MouseLeave += (_, _) => PaintLights();
+        Activated += (_, _) => PaintLights();
+        Deactivated += (_, _) => PaintLights();
+        root.Children.Add(_lights);
 
         var right = new DockPanel { LastChildFill = true };
         // The toolbar's ‹ › through the pages seen (System Settings'); a sub-page's back reaches its parent.
@@ -341,29 +380,33 @@ public sealed partial class SettingsWindow : Window
         headerRow.Children.Add(_capsule);
         headerRow.Children.Add(_title);
         _header.Child = headerRow;
-        _scroll = new ScrollViewer { VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled, Content = _page, Focusable = false };
-        MacScrollBar.Apply(_scroll, () => _t.Animations, barTop: ToolbarHeight); // the bar below the toolbar (macOS's)
-        SmoothScroll.Attach(_scroll, () => _t.Animations);
-        // The page goes under the toolbar's bar at its edge: above it, only the bar's diffused picture of the page.
-        _scroll.OpacityMask = new LinearGradientBrush(new GradientStopCollection
-        {
-            new(Color.FromArgb(0x00, 0, 0, 0), 0), new(Color.FromArgb(0x00, 0, 0, 0), 1), new(Color.FromArgb(0xFF, 0, 0, 0), 1),
-        }, new Point(0, 0), new Point(0, ToolbarHeight)) { MappingMode = BrushMappingMode.Absolute };
-        _bandPicture.Fill = new VisualBrush(_page) { Stretch = Stretch.Fill, ViewboxUnits = BrushMappingMode.Absolute };
-        _band.Children.Add(_bandPicture);
+        _slotA = new PageSlot(ToolbarHeight, () => _t.Animations);
+        _slotB = new PageSlot(ToolbarHeight, () => _t.Animations);
+        _active = _slotA;
+        _outgoing = _slotB;
+        Panel.SetZIndex(_active.Scroll, 0);
+        Panel.SetZIndex(_outgoing.Scroll, 1);
+        _outgoing.Scroll.Visibility = Visibility.Collapsed;
+        _outgoing.Scroll.IsHitTestVisible = false;
         _band.Children.Add(_bandTint);
-        _scroll.ScrollChanged += (_, _) => PlaceBand();
-        // A control the keys go to (Tab) is brought in below the toolbar, not under it (WPF brings it to the view's top).
-        _page.RequestBringIntoView += (_, e) =>
+        _band.Children.Add(_bandSheen);
+        foreach (var slot in new[] { _slotA, _slotB })
         {
-            if (e.TargetObject is not FrameworkElement target || !_page.IsAncestorOf(target) || target.ActualHeight <= 0) return;
-            e.Handled = true;
-            SmoothScroll.IntoView(_scroll, target, _t.Animations, above: ToolbarHeight + 8);
-        };
-        // The page shown before fades out over the new one as a picture (Show); the toolbar over both.
-        var pageArea = new Grid();
-        pageArea.Children.Add(_scroll);
-        pageArea.Children.Add(_was);
+            var sl = slot;
+            sl.Scroll.ScrollChanged += (_, _) => { if (ReferenceEquals(sl, _active)) PlaceBand(); };
+            sl.Page.SizeChanged += (_, _) => { if (ReferenceEquals(sl, _active)) PlaceBand(); };
+            // A control the keys go to (Tab) is brought in below the toolbar, not under it (WPF brings it to the view's top).
+            sl.Page.RequestBringIntoView += (_, e) =>
+            {
+                if (!ReferenceEquals(sl, _active) || e.TargetObject is not FrameworkElement target || !sl.Page.IsAncestorOf(target) || target.ActualHeight <= 0) return;
+                e.Handled = true;
+                SmoothScroll.IntoView(sl.Scroll, target, _t.Animations, above: ToolbarHeight + 8);
+            };
+        }
+        _title.RenderTransform = _titleSlide;
+        var pageArea = new Grid { ClipToBounds = true };
+        pageArea.Children.Add(_slotA.Scroll);
+        pageArea.Children.Add(_slotB.Scroll);
         pageArea.Children.Add(_band);
         pageArea.Children.Add(_header);
         right.Children.Add(pageArea);
@@ -397,10 +440,47 @@ public sealed partial class SettingsWindow : Window
         SourceInitialized += (_, _) => Chrome();
         Restyle(t);
         Show(page != null && AllPages.Contains(page) ? page : "general");
-        Closed += (_, _) => Leave();
+        Loaded += (_, _) => { PaintLights(); Tween.Stepped -= OnTweenStepped; Tween.Stepped += OnTweenStepped; };
+        Closed += (_, _) => { Tween.Stepped -= OnTweenStepped; Leave(); };
     }
 
-    static Ellipse Light(Color c) => new() { Width = 12, Height = 12, Fill = new SolidColorBrush(c), Margin = new Thickness(0, 0, 8, 0) };
+    static Ellipse Light(Color c) => new() { Width = 12, Height = 12, Fill = new SolidColorBrush(c), StrokeThickness = 0.5 };
+
+    static System.Windows.Shapes.Path LightGlyph(string data, Color color)
+    {
+        var g = Geometry.Parse(data);
+        g.Freeze();
+        return new System.Windows.Shapes.Path
+        {
+            Data = g, Width = 12, Height = 12, Stroke = new SolidColorBrush(color), StrokeThickness = 1.25,
+            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
+            IsHitTestVisible = false, Opacity = 0,
+        };
+    }
+
+    static Grid LightSlot(Ellipse dot, System.Windows.Shapes.Path glyph)
+    {
+        var slot = new Grid { Width = 12, Height = 12, Margin = new Thickness(0, 0, 8, 0) };
+        slot.Children.Add(dot);
+        slot.Children.Add(glyph);
+        return slot;
+    }
+
+    void PaintLights()
+    {
+        bool over = _lights.IsMouseOver;
+        bool lit = IsActive || over || !IsLoaded;
+        var inactive = new SolidColorBrush(_t.Dark ? Color.FromArgb(0x45, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x28, 0, 0, 0));
+        var rim = new SolidColorBrush(_t.Dark ? Color.FromArgb(0x28, 0, 0, 0) : Color.FromArgb(0x22, 0, 0, 0));
+        CloseButton.Fill = lit ? new SolidColorBrush(CloseColor) : inactive;
+        _minimizeButton.Fill = lit ? new SolidColorBrush(MinimizeColor) : inactive;
+        ZoomButton.Fill = lit ? new SolidColorBrush(ZoomColor) : inactive;
+        CloseButton.Stroke = _minimizeButton.Stroke = ZoomButton.Stroke = rim;
+        double target = over ? 1 : 0;
+        double ms = _t.Animations && IsLoaded ? 90 : 0;
+        foreach (var glyph in new[] { _closeGlyph, _minimizeGlyph, _zoomGlyph })
+            Tween.To(glyph, OpacityProperty, target, ms, Tween.Out);
+    }
 
     // The sidebar runs to the window's edges, a line between it and the page (macOS 27 took back 26's floating sidebar:
     // the user's "作業 5 は両方戻す", 2026-10-19). From 2026-10-18 (the user's "C") it floated as glass 8 DIP in, rounded
@@ -455,17 +535,26 @@ public sealed partial class SettingsWindow : Window
     /// <summary>The system backdrop DWM has for the window (diagnostics: 3 Acrylic, 2 Mica, 0 or 1 none; -1 unread).</summary>
     public int Backdrop => Handle != IntPtr.Zero && Native.DwmGetWindowAttribute(Handle, 38, out int v, 4) == 0 ? v : -1;
 
-    /// <summary>The toolbar's bar comes as the page scrolls under it (over the first 8 DIPs), showing what is there, diffused.</summary>
+    /// <summary>The toolbar's bar comes as the page scrolls under it (over the first 8 DIPs).</summary>
     void PlaceBand()
     {
-        double y = _scroll.VerticalOffset, shown = Math.Clamp(y / BandFadeBy, 0, 1);
+        double stretch = SmoothScroll.Stretched(_scroll);
+        _bandStretch = stretch;
+        double y = _scroll.VerticalOffset + stretch, shown = Math.Clamp(y / BandFadeBy, 0, 1);
         _band.Opacity = shown;
         _band.Visibility = shown > 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (shown > 0 && _bandPicture.Fill is VisualBrush picture)
-            picture.Viewbox = new Rect(0, y - ToolbarHeight - BandBlur, Math.Max(1, _page.ActualWidth), ToolbarHeight + 2 * BandBlur); // the page's own top is the toolbar's height down
     }
 
-    /// <summary>The toolbar's bar in the pane's colour: with glass as see-through as the slider says (macOS 27's: "the background frosts over to a nearly solid color"), else nearly or wholly solid.</summary>
+    void OnTweenStepped()
+    {
+        double stretch = SmoothScroll.Stretched(_scroll);
+        if (stretch == 0 && _bandStretch == 0) return;
+        PlaceBand();
+    }
+
+    static T Frozen<T>(T f) where T : Freezable { if (f.CanFreeze) f.Freeze(); return f; }
+
+    /// <summary>The toolbar's bar in the pane's colour: frosted translucency on Acrylic, else nearly or wholly solid.</summary>
     void TintBand()
     {
         var c = ((SolidColorBrush)_pane.Background).Color;
@@ -475,9 +564,11 @@ public sealed partial class SettingsWindow : Window
             "mica" => 0xE0,
             _ => 0xFF,
         };
-        _bandTint.Background = new SolidColorBrush(Color.FromArgb(alpha, c.R, c.G, c.B));
+        _bandTint.Background = Frozen(new SolidColorBrush(Color.FromArgb(alpha, c.R, c.G, c.B)));
         _bandTint.BorderBrush = _line;
-        _bandPicture.Visibility = alpha < 0xFF ? Visibility.Visible : Visibility.Collapsed;
+        _bandSheen.Background = Look == "glass"
+            ? Frozen(new LinearGradientBrush(Color.FromArgb((byte)(_t.Dark ? 0x16 : 0x45), 0xFF, 0xFF, 0xFF), Color.FromArgb(0, 0xFF, 0xFF, 0xFF), 90))
+            : null;
     }
 
     /// <summary>The window has a system menu (diagnostics: DWM draws its caption buttons through the glass if it has).</summary>
@@ -491,35 +582,43 @@ public sealed partial class SettingsWindow : Window
         var c = ((SolidColorBrush)_text).Color;
         // Accessibility's "Increase contrast" (2026-10-22): dimmed words darker, the cards' lines and borders plain.
         bool contrast = Materials.HighContrastEdges && !t.HighContrast;
-        _dim = new SolidColorBrush(Color.FromArgb((byte)(c.A * (contrast ? 0.82 : 0.6)), c.R, c.G, c.B));
+        _dim = Frozen(new SolidColorBrush(Color.FromArgb((byte)(c.A * (contrast ? 0.82 : 0.6)), c.R, c.G, c.B)));
         Look = LookFor(t);
         bool glass = Look == "glass";
-        var plain = new SolidColorBrush(t.Dark ? Color.FromRgb(0x28, 0x28, 0x28) : Color.FromRgb(0xE8, 0xE8, 0xE8)); // without a backdrop
+        var plain = Frozen(new SolidColorBrush(t.Dark ? Color.FromRgb(0x28, 0x28, 0x28) : Color.FromRgb(0xE8, 0xE8, 0xE8))); // without a backdrop
         // The glass window (2026-10-22, the user's "C"): the page see-through, its cards a lighter glass with a rim of
         // light (CardEdge); opaque otherwise.
-        _card = new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x8C, 0x34, 0x34, 0x3A) : Color.FromArgb(0xB0, 0xFF, 0xFF, 0xFF))
-            : t.Dark ? Color.FromRgb(0x2C, 0x2C, 0x2C) : Colors.White);
-        _line = new SolidColorBrush(contrast ? (t.Dark ? Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x52, 0, 0, 0))
-            : t.Dark ? Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0));
-        _accent = new SolidColorBrush(Color.FromRgb(t.Accent.R, t.Accent.G, t.Accent.B));
+        _card = Frozen(new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x8C, 0x34, 0x34, 0x3A) : Color.FromArgb(0xB0, 0xFF, 0xFF, 0xFF))
+            : t.Dark ? Color.FromRgb(0x2C, 0x2C, 0x2C) : Colors.White));
+        _line = Frozen(new SolidColorBrush(contrast ? (t.Dark ? Color.FromArgb(0x59, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x52, 0, 0, 0))
+            : t.Dark ? Color.FromArgb(0x1A, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0)));
+        _accent = Frozen(new SolidColorBrush(Color.FromRgb(t.Accent.R, t.Accent.G, t.Accent.B)));
+        if (contrast)
+            (_cardEdgeBrush, _cardEdgeWidth) = (_line, 1);
+        else if (glass)
+            (_cardEdgeBrush, _cardEdgeWidth) = (Frozen(new LinearGradientBrush(t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
+                t.Dark ? Color.FromArgb(0x0C, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x30, 0, 0, 0), 90)), 1);
+        else
+            (_cardEdgeBrush, _cardEdgeWidth) = (_line, t.Dark ? 0 : 0.5);
         Foreground = _text;
         _title.Foreground = _text;
         _back.Child = Glyphs.Stroke(Glyphs.Back, 14, _text, 1.8);
         _forward.Child = Glyphs.Stroke(Glyphs.Chevron, 14, _text, 1.8);
-        _hover = new SolidColorBrush(t.Dark ? Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0));
+        _hover = Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0)));
+        _sideHover = Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0D, 0, 0, 0)));
         Background = Look != "solid" ? Brushes.Transparent : plain;
-        _pane.Background = new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x50, 0x1E, 0x1E, 0x22) : Color.FromArgb(0x60, 0xF2, 0xF2, 0xF4))
-            : t.Dark ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xF2, 0xF2, 0xF2));
+        _pane.Background = Frozen(new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x50, 0x1E, 0x1E, 0x22) : Color.FromArgb(0x60, 0xF2, 0xF2, 0xF4))
+            : t.Dark ? Color.FromRgb(0x1E, 0x1E, 0x1E) : Color.FromRgb(0xF2, 0xF2, 0xF2)));
         // The sidebar: the backdrop (or the old sidebar's colour without it), a line at its edge to the page; as glass a
         // faint tint, a sheen from its top and the line a line of light.
-        _sidebarBack.Background = glass ? new SolidColorBrush(t.Dark ? Color.FromArgb(0x30, 0x14, 0x14, 0x1A) : Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF))
+        _sidebarBack.Background = glass ? Frozen(new SolidColorBrush(t.Dark ? Color.FromArgb(0x30, 0x14, 0x14, 0x1A) : Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF)))
             : Look == "mica" ? Brushes.Transparent : plain;
-        _sideSheen.Background = glass ? new LinearGradientBrush(new GradientStopCollection
+        _sideSheen.Background = glass ? Frozen(new LinearGradientBrush(new GradientStopCollection
         {
             new(Color.FromArgb((byte)(t.Dark ? 0x16 : 0x40), 0xFF, 0xFF, 0xFF), 0), new(Color.FromArgb(0, 0xFF, 0xFF, 0xFF), 0.4),
-        }, 90) : null;
-        _sideRim.BorderBrush = contrast ? _line : new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xC0, 0xFF, 0xFF, 0xFF))
-            : t.Dark ? Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1F, 0, 0, 0));
+        }, 90)) : null;
+        _sideRim.BorderBrush = contrast ? _line : Frozen(new SolidColorBrush(glass ? (t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xC0, 0xFF, 0xFF, 0xFF))
+            : t.Dark ? Color.FromArgb(0x2E, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x1F, 0, 0, 0)));
         TintBand();
         // The toolbar's capsule: a light glass in either look (lit from the top, a rim of light, a soft shadow under it);
         // a plain border with increase contrast, the theme's own colours in high contrast.
@@ -531,19 +630,26 @@ public sealed partial class SettingsWindow : Window
         }
         else
         {
-            _capsule.Background = t.Dark
+            _capsule.Background = Frozen(t.Dark
                 ? new LinearGradientBrush(Color.FromArgb(0x9E, 0x4C, 0x4C, 0x52), Color.FromArgb(0x9E, 0x30, 0x30, 0x36), 90)
-                : new LinearGradientBrush(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), Color.FromArgb(0xC0, 0xF0, 0xF0, 0xF4), 90);
+                : new LinearGradientBrush(Color.FromArgb(0xD8, 0xFF, 0xFF, 0xFF), Color.FromArgb(0xC0, 0xF0, 0xF0, 0xF4), 90));
             var rim = Materials.ContrastRim(t.Dark);
-            _capsule.BorderBrush = contrast ? new SolidColorBrush(Color.FromArgb(rim.A, rim.R, rim.G, rim.B)) : t.Dark
+            _capsule.BorderBrush = Frozen<Brush>(contrast ? new SolidColorBrush(Color.FromArgb(rim.A, rim.R, rim.G, rim.B)) : t.Dark
                 ? new LinearGradientBrush(Color.FromArgb(0x70, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x18, 0xFF, 0xFF, 0xFF), 90)
-                : new LinearGradientBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x24, 0, 0, 0), 90);
-            _capsule.Effect = new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Direction = 270, Opacity = t.Dark ? 0.35 : 0.16 };
+                : new LinearGradientBrush(Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF), Color.FromArgb(0x24, 0, 0, 0), 90));
+            _capsule.Effect = Frozen(new System.Windows.Media.Effects.DropShadowEffect { BlurRadius = 12, ShadowDepth = 2, Direction = 270, Opacity = t.Dark ? 0.35 : 0.16 });
         }
         Chrome();
+        PaintLights();
         BuildSidebar();
         // Made again in the new colours where the user was reading (a theme refresh comes with energy saver, an accent
         // change...: the long Dock page jumped back to its top).
+        if (Page.Length > 0) ShowAgain(now: true);
+    }
+
+    /// <summary>Rebuilds the current page against the shell's current services (after the menu bar is recreated).</summary>
+    public void RefreshPage()
+    {
         if (Page.Length > 0) ShowAgain(now: true);
     }
 
@@ -553,15 +659,19 @@ public sealed partial class SettingsWindow : Window
     /// </summary>
     void ShowAgain(bool now = false)
     {
+        int scheduledAt = _shown;
         void Again()
         {
+            if (!now && _shown != scheduledAt) return;
             double at = _scroll.VerticalOffset;
             // The part the keys were on gets them again in the page made anew (an appearance's step with → or Space made
             // it again, the keyboard's focus went with the old part, and the next key did nothing: D3).
             string? keyed = KeyedControl();
             Show(Page);
+            int builtAt = _shown;
             Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
             {
+                if (_shown != builtAt) return;
                 _scroll.ScrollToVerticalOffset(at);
                 if (keyed != null && Controls.TryGetValue(keyed, out var again) && again.Focusable) again.Focus();
             });
@@ -643,17 +753,27 @@ public sealed partial class SettingsWindow : Window
         var inner = new Grid();
         inner.Children.Add(_placeholder);
         inner.Children.Add(_field);
-        var row = new DockPanel { Margin = new Thickness(8, 0, 8, 0) };
+        _clearSearch.MouseEnter += (_, _) => _clearSearch.Background = _hover;
+        _clearSearch.MouseLeave += (_, _) => _clearSearch.Background = Brushes.Transparent;
+        _clearSearch.MouseLeftButtonDown += (_, e) => e.Handled = true;
+        _clearSearch.MouseLeftButtonUp += (_, e) => { e.Handled = true; _field.Clear(); _field.Focus(); };
+        DockPanel.SetDock(_clearSearch, System.Windows.Controls.Dock.Right);
+        var row = new DockPanel { Margin = new Thickness(8, 0, 6, 0) };
         _glass.Margin = new Thickness(0, 0, 6, 0);
         _glass.VerticalAlignment = VerticalAlignment.Center;
         DockPanel.SetDock(_glass, System.Windows.Controls.Dock.Left);
         row.Children.Add(_glass);
+        row.Children.Add(_clearSearch);
         row.Children.Add(inner);
         _fieldBox.Child = row;
         _fieldBox.MouseLeftButtonDown += (_, e) => { e.Handled = true; _field.Focus(); }; // not a drag of the window
+        _field.GotKeyboardFocus += (_, _) => _fieldBox.BorderBrush = _fieldFocusBrush;
+        _field.LostKeyboardFocus += (_, _) => _fieldBox.BorderBrush = _fieldEdgeBrush;
         _field.TextChanged += (_, _) =>
         {
-            _placeholder.Visibility = _field.Text.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            bool empty = _field.Text.Length == 0;
+            _placeholder.Visibility = empty ? Visibility.Visible : Visibility.Collapsed;
+            _clearSearch.Visibility = empty ? Visibility.Collapsed : Visibility.Visible;
             if (!_composing) Search(_field.Text);
         };
         // The IME's text is not the query yet (as in the search panel).
@@ -667,17 +787,26 @@ public sealed partial class SettingsWindow : Window
     }
 
     FrameworkElement _glass = new Grid();
+    readonly Border _clearSearch = new()
+    {
+        Width = 18, Height = 18, CornerRadius = new CornerRadius(9), Background = Brushes.Transparent,
+        VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(4, 0, 0, 0), Visibility = Visibility.Collapsed,
+    };
+    Brush _fieldEdgeBrush = Brushes.Transparent, _fieldFocusBrush = Brushes.DodgerBlue;
 
     void StyleSearch()
     {
-        var dim = new SolidColorBrush(Color.FromArgb(0x99, ((SolidColorBrush)_text).Color.R, ((SolidColorBrush)_text).Color.G, ((SolidColorBrush)_text).Color.B));
-        _fieldBox.Background = new SolidColorBrush(_t.Dark ? Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0F, 0, 0, 0));
-        _fieldBox.BorderBrush = new SolidColorBrush(_t.Dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0));
+        var dim = Frozen(new SolidColorBrush(Color.FromArgb(0x99, ((SolidColorBrush)_text).Color.R, ((SolidColorBrush)_text).Color.G, ((SolidColorBrush)_text).Color.B)));
+        _fieldBox.Background = Frozen(new SolidColorBrush(_t.Dark ? Color.FromArgb(0x1F, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x0F, 0, 0, 0)));
+        _fieldEdgeBrush = Frozen(new SolidColorBrush(_t.Dark ? Color.FromArgb(0x14, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x14, 0, 0, 0)));
+        _fieldFocusBrush = Frozen(new SolidColorBrush(Color.FromArgb(0xA0, _t.Accent.R, _t.Accent.G, _t.Accent.B)));
+        _fieldBox.BorderBrush = _field.IsKeyboardFocused ? _fieldFocusBrush : _fieldEdgeBrush;
         _field.Foreground = _text;
         _field.CaretBrush = _text;
         _field.SelectionBrush = _accent;
         _placeholder.Foreground = dim;
         _noResults.Foreground = dim;
+        _clearSearch.Child = Glyphs.Stroke(Glyphs.Cross, 9, dim, 1.6);
         // The magnifier in the theme's colours.
         if (_fieldBox.Child is DockPanel row)
         {
@@ -700,7 +829,11 @@ public sealed partial class SettingsWindow : Window
         if (q == _query) return;
         _query = q;
         FilterSidebar();
-        if (_query.Length == 0) { Show(Page); return; }
+        if (_query.Length == 0)
+        {
+            Show(Page);
+            return;
+        }
         var hits = Matches();
         Show(hits.Contains(Page) || hits.Count == 0 ? Page : hits[0]);
     }
@@ -743,23 +876,28 @@ public sealed partial class SettingsWindow : Window
         string? key = AllPages.FirstOrDefault(k => !_texts.ContainsKey(k));
         if (key != null)
         {
+            string savedTitle = _title.Text;
+            var savedControls = Controls;
             _indexing = true;
+            _buildTarget = _indexPage;
+            Controls = new Dictionary<string, FrameworkElement>();
             try
             {
-                Leave();
-                _page.Children.Clear();
-                Controls.Clear();
-                _rows.Clear();
+                _indexPage.Children.Clear();
                 Build(key);
-                _texts[key] = (_title.Text, [.. Texts(_page)]);
+                _texts[key] = (_title.Text, [.. Texts(_indexPage)]);
             }
-            finally { _indexing = false; }
+            finally
+            {
+                _title.Text = savedTitle;
+                _indexPage.Children.Clear();
+                Controls = savedControls;
+                _buildTarget = null;
+                _indexing = false;
+            }
             return key;
         }
-        Leave();
-        _page.Children.Clear();
-        Controls.Clear();
-        _rows.Clear();
+        _indexPage.Children.Clear();
         _textsRead = true;
         return null;
     }
@@ -852,7 +990,7 @@ public sealed partial class SettingsWindow : Window
     /// <summary>Counts the pages shown: an answer read off the UI thread for a page that is gone is dropped.</summary>
     int _shown;
 
-    void OnLeave(Action undo) => _leave.Add(undo);
+    void OnLeave(Action undo) { if (!_indexing) _leave.Add(undo); }
 
     void Leave()
     {
@@ -952,10 +1090,14 @@ public sealed partial class SettingsWindow : Window
         if (_found.Count > 0)
         {
             var first = _found[0];
+            int page = _shown;
             // The page glides to it (it jumped: 2026-10-19, "B4").
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => SmoothScroll.IntoView(_scroll, first, _t.Animations, above: ToolbarHeight + 8));
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () => { if (page == _shown) SmoothScroll.IntoView(_scroll, first, _t.Animations, above: ToolbarHeight + 8); });
         }
     }
+
+    static readonly Brush BadgeRim = Frozen(new SolidColorBrush(Color.FromArgb(0x38, 0xFF, 0xFF, 0xFF)));
+    static Brush BadgeFill(Color c) => Frozen(new LinearGradientBrush(Lighter(c, 0.16), c, 90));
 
     static FrameworkElement Picture(Geometry g, bool stroke) => stroke ? Glyphs.Stroke(g, 14, Brushes.White, 1.5) : Glyphs.Fill(g, 14, Brushes.White);
 
@@ -963,11 +1105,13 @@ public sealed partial class SettingsWindow : Window
     {
         picture.HorizontalAlignment = HorizontalAlignment.Center;
         picture.VerticalAlignment = VerticalAlignment.Center;
-        var square = new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(color), Child = picture, Margin = new Thickness(0, 0, 9, 0) };
+        var square = new Border { Width = 22, Height = 22, CornerRadius = new CornerRadius(5), Background = BadgeFill(color), BorderBrush = BadgeRim, BorderThickness = new Thickness(0.5), Child = picture, Margin = new Thickness(0, 0, 9, 0) };
         var row = new StackPanel { Orientation = Orientation.Horizontal };
         row.Children.Add(square);
         row.Children.Add(new TextBlock { Text = label, VerticalAlignment = VerticalAlignment.Center, Foreground = _text });
-        var item = new Border { Child = row, Padding = new Thickness(6, 4, 6, 4), CornerRadius = new CornerRadius(6), Background = Brushes.Transparent, Margin = new Thickness(0, GapBefore.Contains(key) ? 10 : 0, 0, 2) };
+        var item = new Border { Child = row, Padding = new Thickness(6, 4, 6, 4), CornerRadius = new CornerRadius(7), Background = Brushes.Transparent, Margin = new Thickness(0, GapBefore.Contains(key) ? 10 : 0, 0, 2) };
+        item.MouseEnter += (_, _) => { if (SubPages.GetValueOrDefault(Page, Page) != key) item.Background = _sideHover; };
+        item.MouseLeave += (_, _) => { if (SubPages.GetValueOrDefault(Page, Page) != key) item.Background = Brushes.Transparent; };
         item.MouseLeftButtonDown += (_, e) => e.Handled = true; // not a drag of the window
         item.MouseLeftButtonUp += (_, e) => { e.Handled = true; Show(key); };
         // The keys (D3): Tab reaches the section shown, ↑ ↓ go to the one above or below and show it (System Settings').
@@ -993,24 +1137,81 @@ public sealed partial class SettingsWindow : Window
 
     /// <summary>
     /// Shows page <paramref name="key"/> (one of <see cref="PageKeys"/> or <see cref="SubPages"/>). Another page
-    /// crossfades with the one before (B12); the same page made again (a theme, a choice that changes other rows) keeps
-    /// the segmented controls' slides going.
+    /// crossfades over the old scroll slot directly without taking a RenderTargetBitmap snapshot (B12); the same page
+    /// made again keeps segmented controls' slides going.
     /// </summary>
-    public void Show(string key)
+    public void Show(string key) => Show(key, slideDir: 0);
+
+    void Show(string key, int slideDir = 0)
     {
         if (!AllPages.Contains(key)) key = "general";
         bool again = key == Page;
+        if (slideDir == 0 && !again && Page.Length > 0)
+        {
+            if (SubPages.TryGetValue(key, out var parentOfNext) && parentOfNext == Page) slideDir = 1;
+            else if (SubPages.TryGetValue(Page, out var parentOfOld) && parentOfOld == key) slideDir = -1;
+        }
         var sliding = again ? Controls.Where(kv => kv.Value is MacControls.Segmented { Sliding: true })
             .Select(kv => (kv.Key, At: ((MacControls.Segmented)kv.Value).RaisedSet)).ToList() : [];
-        bool fade = !again && Page.Length > 0 && _t.Animations && IsVisible && Snapshot();
-        Show(key, sliding);
+        Tween.Stop(_slotA.Slide, TranslateTransform.XProperty);
+        Tween.Stop(_slotB.Slide, TranslateTransform.XProperty);
+        Tween.Stop(_titleSlide, TranslateTransform.XProperty);
+        Tween.Stop(_slotA.Scroll, OpacityProperty);
+        Tween.Stop(_slotB.Scroll, OpacityProperty);
+        Tween.Stop(_slotA.Page, OpacityProperty);
+        Tween.Stop(_slotB.Page, OpacityProperty);
+        Tween.Stop(_title, OpacityProperty);
+        _slotA.Slide.X = _slotB.Slide.X = _titleSlide.X = 0;
+
+        bool fade = !again && Page.Length > 0 && _t.Animations && IsVisible;
+        if (fade)
+        {
+            (_active, _outgoing) = (_outgoing, _active);
+            Panel.SetZIndex(_active.Scroll, 0);
+            Panel.SetZIndex(_outgoing.Scroll, 1);
+            _outgoing.Scroll.IsHitTestVisible = false;
+            _outgoing.Scroll.Opacity = 1;
+            _outgoing.Scroll.Visibility = Visibility.Visible;
+            _active.Scroll.IsHitTestVisible = true;
+            _active.Scroll.Opacity = 1;
+            _active.Scroll.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            _outgoing.Scroll.Visibility = Visibility.Collapsed;
+            _outgoing.Scroll.Opacity = 1;
+            _outgoing.Page.Children.Clear();
+            _active.Scroll.IsHitTestVisible = true;
+            _active.Scroll.Opacity = _active.Page.Opacity = _title.Opacity = 1;
+            _active.Scroll.Visibility = Visibility.Visible;
+        }
+        BuildPage(key, sliding);
         if (!fade) return;
         PageFades++;
-        _page.Opacity = _title.Opacity = 0;
-        Tween.Together(PageFadeMs, [new(_was, OpacityProperty, 0.0, Tween.SineInOut), new(_page, OpacityProperty, 1.0, Tween.SineInOut), new(_title, OpacityProperty, 1.0, Tween.SineInOut)], () =>
+        _active.Page.Opacity = _title.Opacity = 0;
+        var parts = new List<Tween.Part>
         {
-            _was.Visibility = Visibility.Collapsed;
-            _was.Source = null;
+            new(_outgoing.Scroll, OpacityProperty, 0.0, Tween.SineInOut),
+            new(_active.Page, OpacityProperty, 1.0, Tween.SineInOut),
+            new(_title, OpacityProperty, 1.0, Tween.SineInOut),
+        };
+        if (slideDir != 0 && !ReduceMotion.Calms("pageSlide"))
+        {
+            _active.Slide.X = slideDir * PageSlideDip;
+            _titleSlide.X = slideDir * PageSlideDip * 0.5;
+            _outgoing.Slide.X = 0;
+            parts.Add(new(_active.Slide, TranslateTransform.XProperty, 0.0, Tween.Out));
+            parts.Add(new(_titleSlide, TranslateTransform.XProperty, 0.0, Tween.Out));
+            parts.Add(new(_outgoing.Slide, TranslateTransform.XProperty, -slideDir * PageSlideDip, Tween.Out));
+        }
+        var finishingOutgoing = _outgoing;
+        Tween.Together(PageFadeMs, parts, () =>
+        {
+            finishingOutgoing.Scroll.Visibility = Visibility.Collapsed;
+            finishingOutgoing.Scroll.Opacity = 1;
+            finishingOutgoing.Slide.X = 0;
+            finishingOutgoing.Page.Children.Clear();
+            _active.Slide.X = _titleSlide.X = 0;
         });
     }
 
@@ -1019,47 +1220,7 @@ public sealed partial class SettingsWindow : Window
     public int PageFades { get; private set; }
     public double PageOpacity => _page.Opacity;
 
-    // The page shown before, as a picture over the new one while it fades out.
-    readonly Image _was = new() { IsHitTestVisible = false, Visibility = Visibility.Collapsed, Stretch = Stretch.None, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Top };
-
-    /// <summary>
-    /// The page as shown now (its list's view), as the picture over the next one: a page changed in a frame (2026-10-19,
-    /// the user's "B12"). False when there is nothing to take.
-    /// </summary>
-    bool Snapshot()
-    {
-        double w = _scroll.ActualWidth, h = _scroll.ActualHeight;
-        if (w < 1 || h < 1) return false;
-        var dpi = VisualTreeHelper.GetDpi(this);
-        var picture = new System.Windows.Media.Imaging.RenderTargetBitmap((int)Math.Ceiling(w * dpi.DpiScaleX), (int)Math.Ceiling(h * dpi.DpiScaleY), dpi.PixelsPerInchX, dpi.PixelsPerInchY, PixelFormats.Pbgra32);
-        var visual = new DrawingVisual();
-        var view = new Rect(0, 0, w, h);
-        using (var dc = visual.RenderOpen())
-        {
-            dc.DrawRectangle(new VisualBrush(_scroll) { Stretch = Stretch.Fill, ViewboxUnits = BrushMappingMode.Absolute, Viewbox = view, ViewportUnits = BrushMappingMode.Absolute, Viewport = view }, null, view);
-            // And the toolbar's bar over a page scrolled under it: it fades with the page (it went in a frame, the new
-            // page scrolled to its top at once; 2026-11-06 review).
-            if (_band.Visibility == Visibility.Visible && _band.ActualWidth > 0 && _band.ActualHeight > 0)
-            {
-                var at = _band.TranslatePoint(new Point(0, 0), _scroll);
-                var band = new Rect(at.X, at.Y, _band.ActualWidth, _band.ActualHeight);
-                dc.PushOpacity(_band.Opacity);
-                dc.DrawRectangle(new VisualBrush(_band) { Stretch = Stretch.Fill }, null, band);
-                dc.Pop();
-            }
-        }
-        picture.Render(visual);
-        picture.Freeze();
-        Tween.Stop(_was, OpacityProperty);
-        _was.Source = picture;
-        _was.Width = w;
-        _was.Height = h;
-        _was.Opacity = 1;
-        _was.Visibility = Visibility.Visible;
-        return true;
-    }
-
-    void Show(string key, List<(string Key, (double X, double Width) At)> sliding)
+    void BuildPage(string key, List<(string Key, (double X, double Width) At)> sliding)
     {
         Leave();
         Page = key;
@@ -1067,8 +1228,12 @@ public sealed partial class SettingsWindow : Window
         foreach (var (k, item) in _items)
         {
             bool on = k == section;
-            item.Background = on ? _accent : Brushes.Transparent;
-            if (((StackPanel)item.Child).Children[1] is TextBlock tb) tb.Foreground = on ? Brushes.White : _text;
+            item.Background = on ? _accent : item.IsMouseOver ? _sideHover : Brushes.Transparent;
+            if (((StackPanel)item.Child).Children[1] is TextBlock tb)
+            {
+                tb.Foreground = on ? Brushes.White : _text;
+                tb.FontWeight = on ? FontWeights.Medium : FontWeights.Normal;
+            }
         }
         Visited(key);
         _page.Children.Clear();
@@ -1076,6 +1241,7 @@ public sealed partial class SettingsWindow : Window
         _rows.Clear();
         Build(key);
         _scroll.ScrollToTop();
+        PlaceBand();
         MarkFound();
         foreach (var (k, at) in sliding)
             if (Controls.GetValueOrDefault(k) is MacControls.Segmented s) s.SlideFrom(at);
@@ -1169,9 +1335,10 @@ public sealed partial class SettingsWindow : Window
             a.Material == "translucent" ? 0 : Array.IndexOf(materials, a.Material), i =>
             {
                 bool glass = Materials.GlassPossible(_t, a);
+                int before = _shown;
                 a.Material = materials[i];
                 _host.Apply(SettingsArea.Appearance);
-                if (Materials.GlassPossible(_t, a) != glass) ShowAgain(); // the Liquid Glass row below comes alive or goes dim
+                if (_shown == before && Materials.GlassPossible(_t, a) != glass) ShowAgain(); // the Liquid Glass row below comes alive or goes dim
             }), _s["set.materialDetail"])));
         // ReduceMotion "off" = animations on.
         string[] motion = ["system", "off", "on"];
@@ -1189,19 +1356,26 @@ public sealed partial class SettingsWindow : Window
         TintShows(glassShows && a.LiquidGlass);
         var glass = Switch("appearance.liquidGlass", a.LiquidGlass, on =>
         {
+            int before = _shown;
             a.LiquidGlass = on;
             _host.Apply(SettingsArea.Appearance);
-            TintShows(glassShows && on);
-            if (Materials.LensPossible(_t, a) != lensShows) ShowAgain(); // the lens's row below comes alive or goes dim
+            if (_shown == before)
+            {
+                TintShows(glassShows && on);
+                if (Materials.LensPossible(_t, a) != lensShows) ShowAgain(); // the lens's row below comes alive or goes dim
+            }
         });
         if (!glassShows) { glass.IsEnabled = false; glass.Opacity = 0.4; }
         // The lens (ADR-016): the glass bends what is behind it, read from a capture of the screen without the shell's
         // glass, so the switch says that the glass is then not in screenshots (the user's choice, 2026-10-18).
         var lens = Switch("appearance.lens", a.Lens, on => { a.Lens = on; _host.Apply(SettingsArea.Appearance); });
         if (!lensShows) { lens.IsEnabled = false; lens.Opacity = 0.4; }
+        string lensDetail = lensShows
+            ? (Frostbar.Platform.Dwm.LensCapture.UsingDda ? _s["set.lensDetailVisible"] : _s["set.lensDetail"])
+            : !Frostbar.Platform.Dwm.LensCapture.Available ? _s["set.lensNone"] : _s["set.lensNeedsGlass"];
         Add(Group(Row(_s["set.liquidGlass"], glass, glassShows ? _s["set.liquidGlassDetail"] : _s["set.liquidGlassSolid"]),
             SliderRow(_s["set.glassTint"], tint, _s["set.glassClear"], _s["set.glassTinted"]),
-            Row(_s["set.lens"], lens, lensShows ? _s["set.lensDetail"] : !Frostbar.Platform.Dwm.LensCapture.Available ? _s["set.lensNone"] : _s["set.lensNeedsGlass"])));
+            Row(_s["set.lens"], lens, lensDetail)));
         Add(ScrollBarsGroup()); // macOS's scroll bars at the end of its Appearance (2026-10-22)
     }
 
@@ -1250,17 +1424,30 @@ public sealed partial class SettingsWindow : Window
         var icons = _host.TrayIcons();
         if (icons.Count == 0) { Add(Note(_s["set.trayIconsNone"])); return; }
         string[] places = [.. TrayPlaces.Names.Select(n => _s["set.tray" + char.ToUpperInvariant(n[0]) + n[1..]])];
-        Add(Group([.. icons.Select(icon =>
+        // "All Icons" first (2026-11-16, the user's "set them all at once", and "icons that appear later too"): it puts
+        // every icon there and drops each icon's own place; it shows a choice only while each listed icon is there.
+        var rows = new Dictionary<string, MacControls.Segmented>();
+        int Common() => TrayPlaces.Common(m.TrayIcons, icons.Select(i => i.Key), m.TrayIconsDefault) is { } p ? (int)p : -1;
+        var all = Choice("menuBar.trayIcons.all", places, Common(), i =>
+        {
+            m.TrayIconsDefault = TrayPlaces.PutAll(m.TrayIcons, (TrayPlace)i);
+            foreach (var row in rows.Values) row.Select(i);
+            _host.Apply(SettingsArea.TrayIcons);
+        });
+        var list = new List<FrameworkElement> { Row(_s["set.trayAll"], all, _s["set.trayAllDetail"]) };
+        list.AddRange(icons.Select(icon =>
         {
             FrameworkElement picture = icon.Icon != null ? new Image { Source = icon.Icon, Width = 16, Height = 16 } : new Border { Width = 16, Height = 16 };
-            var choice = Choice("menuBar.trayIcon." + icon.Key, places, (int)TrayPlaces.Parse(m.TrayIcons.GetValueOrDefault(icon.Key)), i =>
+            var choice = Choice("menuBar.trayIcon." + icon.Key, places, (int)TrayPlaces.Of(m.TrayIcons, icon.Key, m.TrayIconsDefault), i =>
             {
-                if ((TrayPlace)i == TrayPlace.Bar) m.TrayIcons.Remove(icon.Key); // the default is not written
-                else m.TrayIcons[icon.Key] = TrayPlaces.Names[i];
+                TrayPlaces.Put(m.TrayIcons, icon.Key, (TrayPlace)i, m.TrayIconsDefault);
+                all.Select(Common());
                 _host.Apply(SettingsArea.TrayIcons);
             });
+            rows[icon.Key] = choice;
             return ItemRow(picture, icon.Name, icon.Detail == icon.Name ? null : icon.Detail, choice);
-        })]));
+        }));
+        Add(Group([.. list]));
         Add(Note(_s["set.trayIconsDetail"]));
     }
 
@@ -1462,7 +1649,7 @@ public sealed partial class SettingsWindow : Window
     /// </summary>
     void KeyboardPage()
     {
-        _shortcutShows.Clear();
+        if (!_indexing) _shortcutShows.Clear();
         KeyRepeat(); // first, as macOS's Keyboard page has it (stage 4-2)
         Add(Caption(_s["set.keysOpen"]));
         Add(Group(HotCornerActions.ForOpenKeys.Select(a => ShortcutRow(a, _s["corner." + a])).ToArray()));
@@ -1543,6 +1730,7 @@ public sealed partial class SettingsWindow : Window
             Show();
         };
         box.LostKeyboardFocus += (_, _) => Stop();
+        OnLeave(Stop);
         box.PreviewKeyDown += (_, e) =>
         {
             if (!capturing) return;
@@ -1575,7 +1763,7 @@ public sealed partial class SettingsWindow : Window
             foreach (var show in _shortcutShows) show();
         };
         Controls[control] = box;
-        _shortcutShows.Add(Show);
+        if (!_indexing) _shortcutShows.Add(Show);
         Show();
         var row = (Border)Row(label, box);
         var words = (StackPanel)((Grid)row.Child).Children[0];
@@ -1595,7 +1783,7 @@ public sealed partial class SettingsWindow : Window
         var q = _settings.Search;
         // The keys that open the search (stage 6-1): recorded as the shortcuts are; Delete leaves none (the menu bar's
         // magnifier still opens it).
-        _shortcutShows.Clear();
+        if (!_indexing) _shortcutShows.Clear();
         Add(Group(KeysRow("search.hotkey", ShellApp.SearchShortcut, _s["set.searchKey"],
             () => q.Hotkey == SearchSettings.NoHotkey ? null : q.Hotkey, text => q.Hotkey = text ?? SearchSettings.NoHotkey)));
         // The file search's source: a choice only where Everything runs (or was chosen, to be able to set it back);
@@ -1653,7 +1841,7 @@ public sealed partial class SettingsWindow : Window
 
     // ---- pieces -----------------------------------------------------------------------------------------------
 
-    void Add(UIElement e) => _page.Children.Add(e);
+    void Add(UIElement e) => (_buildTarget ?? _page).Children.Add(e);
 
     TextBlock Caption(string text) => new() { Text = text, FontWeight = FontWeights.SemiBold, Foreground = _text, Margin = new Thickness(4, 10, 0, 6) };
 
@@ -1673,34 +1861,22 @@ public sealed partial class SettingsWindow : Window
             }
             stack.Children.Add(rows[i]);
         }
-        var (edge, width) = CardEdge();
         var card = new Border
         {
             Background = _card, CornerRadius = new CornerRadius(10), Child = stack, Margin = new Thickness(0, 0, 0, 12),
-            BorderBrush = edge, BorderThickness = new Thickness(width),
+            BorderBrush = _cardEdgeBrush, BorderThickness = new Thickness(_cardEdgeWidth),
         };
-        PressSpill.SetGlass(card, true); // a press near it lights its edge (the glass window)
+        if (!_indexing) PressSpill.SetGlass(card, true); // a press near it lights its edge (the glass window)
         return card;
     }
 
-    /// <summary>
-    /// A card's border: plain in both appearances with increase contrast, a rim of light on the glass window (lit from
-    /// its top), faint otherwise (none in the dark).
-    /// </summary>
-    (Brush Brush, double Width) CardEdge()
-    {
-        if (Materials.HighContrastEdges && !_t.HighContrast) return (_line, 1);
-        if (Look == "glass")
-            return (new LinearGradientBrush(_t.Dark ? Color.FromArgb(0x40, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0xFF, 0xFF, 0xFF, 0xFF),
-                _t.Dark ? Color.FromArgb(0x0C, 0xFF, 0xFF, 0xFF) : Color.FromArgb(0x30, 0, 0, 0), 90), 1);
-        return (_line, _t.Dark ? 0 : 0.5);
-    }
+    (Brush Brush, double Width) CardEdge() => (_cardEdgeBrush, _cardEdgeWidth);
 
     /// <summary>A row of a group, in a rounded cell that a search marks (<see cref="MarkFound"/>).</summary>
     Border Cell(FrameworkElement content)
     {
         var cell = new Border { Child = content, CornerRadius = new CornerRadius(7), Margin = new Thickness(4, 2, 4, 2) };
-        _rows.Add(cell);
+        if (!_indexing) _rows.Add(cell);
         return cell;
     }
 
@@ -1728,7 +1904,7 @@ public sealed partial class SettingsWindow : Window
     /// <summary>A row that opens another page (General → About): a small coloured picture, the label, a chevron; the whole row takes the click.</summary>
     FrameworkElement NavRow(string key, Geometry glyph, Color color, string label, string page)
     {
-        var square = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(5), Background = new SolidColorBrush(color), Margin = new Thickness(0, 0, 10, 0), Child = Glyphs.Stroke(glyph, 13, Brushes.White, 1.5) };
+        var square = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(5), Background = BadgeFill(color), BorderBrush = BadgeRim, BorderThickness = new Thickness(0.5), Margin = new Thickness(0, 0, 10, 0), Child = Glyphs.Stroke(glyph, 13, Brushes.White, 1.5) };
         var chevron = Glyphs.Stroke(Glyphs.Chevron, 12, _dim, 1.6);
         var dock = new DockPanel { LastChildFill = true, Margin = new Thickness(8, 6, 8, 6), Background = Brushes.Transparent };
         DockPanel.SetDock(square, System.Windows.Controls.Dock.Left);

@@ -182,6 +182,7 @@ public sealed class Strings
         ["set.liquidGlassSolid"] = "背景が不透明のとき（Windows の透明効果がオフのとき、ハイコントラストのときも）は効きません。",
         ["set.lens"] = "縁で背後を曲げる",
         ["set.lensDetail"] = "Dock やメニューの縁で、後ろにあるものがレンズのように曲がって見えます。オンの間、Dock・メニュー・パネルはスクリーンショットや画面共有に写りません。",
+        ["set.lensDetailVisible"] = "Dock やメニューの縁で、後ろにあるものがレンズのように曲がって見えます。",
         ["set.lensNeedsGlass"] = "「光るガラス」がオンのときに使えます。",
         ["set.glassTint"] = "ガラスの色合い", // not 透明度: the Background beside it has a 透明 of its own (2026-11-01, the user's choice)
         ["set.glassClear"] = "澄んだ",
@@ -211,6 +212,7 @@ public sealed class Strings
         ["set.tray"] = "ほかのアプリのアイコンを表示", ["set.restartNote"] = "Frostbar を再起動すると反映されます。",
         ["set.trayIcons"] = "アイコンの置き場所", ["set.trayIconsDetail"] = "メニューバーに入りきらないアイコンは「»」の中に入ります。",
         ["set.trayIconsNone"] = "ほかのアプリのアイコンはありません。",
+        ["set.trayAll"] = "すべてのアイコン", ["set.trayAllDetail"] = "これから現れるアイコンも",
         ["set.trayBar"] = "メニューバー", ["set.trayOverflow"] = "「»」の中", ["set.trayHidden"] = "表示しない",
         ["set.trayBanners"] = "ほかのアプリの通知をバナーで表示",
         ["bar.autoHide"] = "メニューバーを自動的に隠す", ["bar.autoHide.always"] = "常に", ["bar.autoHide.desktop"] = "デスクトップのとき",
@@ -488,6 +490,7 @@ public sealed class Strings
         ["set.liquidGlassSolid"] = "Has no effect while the background is solid (also with Windows' transparency effects off, or in high contrast).",
         ["set.lens"] = "Bend what's behind at the edges",
         ["set.lensDetail"] = "What is behind the Dock and the menus bends at their edges like a lens. While it is on, the Dock, menus and panels don't appear in screenshots or screen sharing.",
+        ["set.lensDetailVisible"] = "What is behind the Dock and the menus bends at their edges like a lens.",
         ["set.lensNeedsGlass"] = "Works while Glowing glass is on.",
         ["set.glassTint"] = "Glass tint",
         ["set.glassClear"] = "Sheer", // not Clear: the Background's Clear is another setting
@@ -517,6 +520,7 @@ public sealed class Strings
         ["set.tray"] = "Show other apps' icons", ["set.restartNote"] = "Applies when Frostbar restarts.",
         ["set.trayIcons"] = "Where Icons Go", ["set.trayIconsDetail"] = "Icons that do not fit in the menu bar go into ».",
         ["set.trayIconsNone"] = "No other apps' icons.",
+        ["set.trayAll"] = "All Icons", ["set.trayAllDetail"] = "Icons that appear later too",
         ["set.trayBar"] = "Menu Bar", ["set.trayOverflow"] = "In »", ["set.trayHidden"] = "Hidden",
         ["set.trayBanners"] = "Show other apps' notifications as banners",
         ["bar.autoHide"] = "Automatically hide the menu bar", ["bar.autoHide.always"] = "Always", ["bar.autoHide.desktop"] = "On Desktop Only",

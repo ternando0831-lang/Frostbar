@@ -12,8 +12,9 @@ namespace Frostbar.Platform.Sys;
 public sealed class RadioService : IDisposable
 {
     readonly Dispatcher _ui;
+    readonly object _gate = new();
     Radio? _wifi, _bluetooth;
-    bool _disposed;
+    volatile bool _disposed;
 
     public RadioState Wifi => _wifi?.State ?? RadioState.Unknown;
     public RadioState Bluetooth => _bluetooth?.State ?? RadioState.Unknown;
@@ -35,27 +36,34 @@ public sealed class RadioService : IDisposable
         try
         {
             var access = await Radio.RequestAccessAsync();
+            if (_disposed) return;
             if (access != RadioAccessStatus.Allowed) Log.Warn($"radios: access {access}; they can be read but maybe not switched");
             var radios = await Radio.GetRadiosAsync();
-            if (_disposed) return;
-            _wifi = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
-            _bluetooth = radios.FirstOrDefault(r => r.Kind == RadioKind.Bluetooth);
-            if (_wifi != null) _wifi.StateChanged += OnStateChanged;
-            if (_bluetooth != null) _bluetooth.StateChanged += OnStateChanged;
+            var wifi = radios.FirstOrDefault(r => r.Kind == RadioKind.WiFi);
+            var bluetooth = radios.FirstOrDefault(r => r.Kind == RadioKind.Bluetooth);
+            lock (_gate)
+            {
+                if (_disposed) return;
+                _wifi = wifi;
+                _bluetooth = bluetooth;
+                if (_wifi != null) _wifi.StateChanged += OnStateChanged;
+                if (_bluetooth != null) _bluetooth.StateChanged += OnStateChanged;
+            }
             Log.Info($"radios: Wi-Fi {Wifi}, Bluetooth {Bluetooth}");
-            _ = _ui.BeginInvoke(() => Changed?.Invoke());
+            _ = _ui.BeginInvoke(() => { if (!_disposed) Changed?.Invoke(); });
         }
         catch (Exception ex) { Log.Warn("radios unavailable", ex); }
     }
 
     void OnStateChanged(Radio sender, object args)
     {
-        if (!_disposed) _ui.BeginInvoke(() => Changed?.Invoke());
+        if (!_disposed) _ui.BeginInvoke(() => { if (!_disposed) Changed?.Invoke(); });
     }
 
     /// <summary>Switches a radio; false when Windows refused (or there is no such radio).</summary>
     public async Task<bool> SetAsync(RadioKind kind, bool on)
     {
+        if (_disposed) return false;
         var radio = kind == RadioKind.WiFi ? _wifi : kind == RadioKind.Bluetooth ? _bluetooth : null;
         if (radio == null) return false;
         try
@@ -69,8 +77,15 @@ public sealed class RadioService : IDisposable
 
     public void Dispose()
     {
-        _disposed = true;
-        if (_wifi != null) _wifi.StateChanged -= OnStateChanged;
-        if (_bluetooth != null) _bluetooth.StateChanged -= OnStateChanged;
+        Radio? wifi, bluetooth;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            wifi = _wifi; _wifi = null;
+            bluetooth = _bluetooth; _bluetooth = null;
+        }
+        if (wifi != null) try { wifi.StateChanged -= OnStateChanged; } catch (Exception) { }
+        if (bluetooth != null) try { bluetooth.StateChanged -= OnStateChanged; } catch (Exception) { }
     }
 }

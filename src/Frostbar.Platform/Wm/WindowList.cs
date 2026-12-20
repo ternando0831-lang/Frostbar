@@ -13,7 +13,11 @@ public static class WindowList
     };
 
     /// <summary>An app window shown on this virtual desktop.</summary>
-    public static bool IsAppWindow(IntPtr h) => IsAppWindowShape(h) && !Native.Cloaked(h);
+    public static bool IsAppWindow(IntPtr h)
+    {
+        if (!IsAppWindowShape(h) || Native.Cloaked(h)) return false;
+        return !Native.IsIconic(h) || VirtualDesktops.PresenceOf(h) == Core.Wm.Presence.Here;
+    }
 
     /// <summary>An app window by its style, owner and class, wherever it is (cloaked windows included).</summary>
     static bool IsAppWindowShape(IntPtr h)

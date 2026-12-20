@@ -92,7 +92,7 @@ public sealed class WelcomeWindow : Window
         root.Children.Add(_body);
         Content = root;
 
-        KeyDown +=(_, e) => { if (e.Key == Key.Escape) { e.Handled = true; Close(); } };
+        KeyDown += (_, e) => { if (e.Key == Key.Escape || e.Key == Key.System && e.SystemKey == Key.F4) { e.Handled = true; Close(); } };
         SourceInitialized += (_, _) => Chrome();
         Closed += (_, _) => { if (!_finished) _done(null); };
         Go(0);
@@ -116,6 +116,13 @@ public sealed class WelcomeWindow : Window
     {
         var h = new WindowInteropHelper(this).Handle;
         if (h == IntPtr.Zero) return;
+        long style = Native.GetWindowLongPtr(h, Native.GWL_STYLE).ToInt64();
+        if ((style & Native.WS_SYSMENU) != 0)
+        {
+            // No system menu: over a frame extended into a see-through window, DWM draws Windows' caption buttons (SettingsWindow, DialogWindow).
+            Native.SetWindowLongPtr(h, Native.GWL_STYLE, new IntPtr(style & ~Native.WS_SYSMENU));
+            Native.SetWindowPos(h, IntPtr.Zero, 0, 0, 0, 0, Native.SWP_NOMOVE | Native.SWP_NOSIZE | Native.SWP_NOZORDER | Native.SWP_NOACTIVATE | Native.SWP_FRAMECHANGED);
+        }
         Native.SetDwm(h, Native.DWMWA_USE_IMMERSIVE_DARK_MODE, _t.Dark ? 1 : 0);
         NativeFrame.Round(h, _t.Dark);
         if (!_t.BlurAllowed) return;
@@ -156,6 +163,11 @@ public sealed class WelcomeWindow : Window
     void Go(int step)
     {
         int towards = Math.Sign(step - _step);
+        bool same = step == _step;
+        var sliding = same
+            ? Controls.Where(kv => kv.Value is MacControls.Segmented { Sliding: true })
+                .Select(kv => (kv.Key, At: ((MacControls.Segmented)kv.Value).RaisedSet)).ToList()
+            : [];
         _step = step;
         _heading.RenderTransform = _headingAt;
         _intro.RenderTransform = _introAt;
@@ -222,6 +234,8 @@ public sealed class WelcomeWindow : Window
         }
         Dots();
         Buttons();
+        foreach (var (k, at) in sliding)
+            if (Controls.GetValueOrDefault(k) is MacControls.Segmented s) s.SlideFrom(at);
     }
 
     void Dots()

@@ -40,9 +40,16 @@ public class PanelPopup : Window
         // One that opens at once (a status item's, as menus do): its content there at once, its glass by its lens
         // (the user's "A レンズの強さで実体化", 2026-10-23).
         if (!FadesIn) { Fades.Materialize(this, _backdrop, Motion.PresenceIn); return; }
-        if (_pieces != null) Fades.FadeIn(this, _backdrop, Fades.MaterializeInMs, center: MaterializeCenter);
+        if (_pieces != null)
+        {
+            var grow = SpecGrows ?? Frostbar.Core.Shell.Materializing.Panel;
+            Fades.FadeIn(this, _backdrop, grow.Ms, center: MaterializeCenter, grow: grow);
+        }
         else Fades.FadeIn(this, _backdrop, Fades.PanelInMs);
     }
+
+    /// <summary>A spec's growing in place of Core's Materializing.Panel (diagnostics: FROSTBAR_E2E_GROW, candidates filmed side by side by nc-appear).</summary>
+    public static Frostbar.Core.Shell.Materializing? SpecGrows { get; set; }
 
     /// <summary>Fades out, then closes (at once when animations are off); a panel of pieces goes back into its item.</summary>
     public void CloseFading()
@@ -134,13 +141,24 @@ public class PanelPopup : Window
         // whole size (2026-10-18, lens-flicker: 10 lenses appearing for the Control Center's 9 pieces as it opened, 9
         // with this).
         _backdrop.SetPieces([], material);
-        LayoutUpdated += (_, _) => PlacePieces();
+        LayoutUpdated += OnLayoutPieces;
         // Laid out before it shows, its parts were not visible then (none placed: the Notification Center, whose layout
         // does not change after it shows, had no glass at all, 2026-10-18): placed again once drawn.
         IsVisibleChanged += (_, _) => { if (IsVisible) Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Loaded, PlacePieces); };
         Tween.Stepped += PlacePieces;
         Fades.Stepped += PlacePieces; // materializing: the content scales without a layout pass
-        Closed += (_, _) => { Tween.Stepped -= PlacePieces; Fades.Stepped -= PlacePieces; };
+    }
+
+    void OnLayoutPieces(object? _, EventArgs __) { if (!_panelClosed) PlacePieces(); }
+    void OnLayoutRetone(object? _, EventArgs __) { if (!_panelClosed) Retone(); }
+
+    bool _panelClosed;
+
+    internal Size MeasureDesired(double maxWidth = double.PositiveInfinity, double maxHeight = double.PositiveInfinity)
+    {
+        if (Content is not UIElement content) return default;
+        content.Measure(new Size(maxWidth, maxHeight));
+        return content.DesiredSize;
     }
 
     /// <summary>The pieces as placed last (diagnostics: pixels in the window).</summary>
@@ -238,6 +256,7 @@ public class PanelPopup : Window
         double kx = s.DpiScaleX, ky = s.DpiScaleY;
         static float Px(double v) => (float)Math.Floor(Math.Round(v, 6) + 0.5); // to a pixel, halves up
         var list = new List<GlassPiece>();
+        Dictionary<ScrollViewer, (float, float, float, float)>? svClips = null;
         foreach (var p in _pieces())
         {
             var e = p.Element;
@@ -255,8 +274,14 @@ public class PanelPopup : Window
                 if (o is UIElement u && !ReferenceEquals(o, Content)) opacity *= u.Opacity;
                 if (o is ScrollViewer sv && o != e && clip == null)
                 {
-                    var v = sv.TransformToAncestor(this).TransformBounds(new Rect(0, 0, sv.ViewportWidth, sv.ViewportHeight));
-                    clip = ((float)(v.Left * kx), (float)(v.Top * ky), (float)(v.Right * kx), (float)(v.Bottom * ky));
+                    svClips ??= new();
+                    if (!svClips.TryGetValue(sv, out var cached))
+                    {
+                        var v = sv.TransformToAncestor(this).TransformBounds(new Rect(0, 0, sv.ViewportWidth, sv.ViewportHeight));
+                        cached = ((float)(v.Left * kx), (float)(v.Top * ky), (float)(v.Right * kx), (float)(v.Bottom * ky));
+                        svClips[sv] = cached;
+                    }
+                    clip = cached;
                 }
             }
             if (opacity <= 0.01) continue;
@@ -270,7 +295,9 @@ public class PanelPopup : Window
         }
         if (_placed != null && _placed.SequenceEqual(list)) return;
         _placed = list;
+        long setting = System.Diagnostics.Stopwatch.GetTimestamp();
         _backdrop.SetPieces(list, _pieceMaterial);
+        if (Frostbar.Platform.Infrastructure.FrameTrace.On) Frostbar.Platform.Infrastructure.FrameTrace.Note($"pieces {list.Count}", setting);
     }
 
     // ---- the keys (KeyNav: "D2", 2026-10-19) ---------------------------------------------------------------------------
@@ -331,6 +358,7 @@ public class PanelPopup : Window
 
     public PanelPopup(ThemeSnapshot t, Material m)
     {
+        ShellStyles.EnsureInstalled(t);
         _keyAccent = Color.FromRgb(t.Accent.R, t.Accent.G, t.Accent.B);
         Animate = t.Animations;
         Title = "Frostbar.Panel";
@@ -351,12 +379,11 @@ public class PanelPopup : Window
         Dim = new SolidColorBrush(Color.FromArgb((byte)(c.A * 0.6), c.R, c.G, c.B));
         Foreground = Text;
         Content = Body;
-        _backdrop = new WindowBackdrop(this, m);
+        _backdrop = new WindowBackdrop(this, m, adapts: true);
         // The glass suits what is behind it, each piece on its own (item 4, the user's "A", 2026-10-19).
         _appearanceDark = t.Dark;
         _backdrop.ToneChanged += OnTone;
-        _backdrop.Adapts = true;
-        LayoutUpdated += (_, _) => Retone();
+        LayoutUpdated += OnLayoutRetone;
         PressLight.Attach(this, () => Animate && _backdrop.Glassy);
         SourceInitialized += (_, _) =>
         {
@@ -383,6 +410,11 @@ public class PanelPopup : Window
 
     protected override void OnClosed(EventArgs e)
     {
+        _panelClosed = true;
+        LayoutUpdated -= OnLayoutRetone;
+        LayoutUpdated -= OnLayoutPieces;
+        Tween.Stepped -= PlacePieces;
+        Fades.Stepped -= PlacePieces;
         base.OnClosed(e);
         _backdrop.Dispose();
     }
