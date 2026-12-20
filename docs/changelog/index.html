@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script>try{var s=localStorage.getItem('color-scheme');if(s==='light'||s==='dark')document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){document.documentElement.dataset.storage='off';}</script>
+<title>Changelog | Frostbar</title>
+<meta name="description" content="Release history for Frostbar, including version 2.0.0 with Genie animations, Spaces virtual desktop slide transitions, and DDA optical glass visible in screenshots.">
+<link rel="canonical" href="https://ternando0831-lang.github.io/Frostbar/changelog/">
+<link rel="icon" href="../icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="../icon-256.png" sizes="256x256" type="image/png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="page-docs">
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="nav-bar">
+    <a class="brand" href="../">
+      <img class="brand-mark" src="../icon-32.png" width="24" height="24" alt="">
+      <span>Frostbar</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <a href="../">Overview</a>
+      <a href="../guide/">Guide</a>
+      <a href="./" aria-current="page">Changelog</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+    </nav>
+
+    <div class="nav-actions">
+      <button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch color theme">
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+        </svg>
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+      </button>
+      <a class="btn-primary btn-compact" href="https://github.com/ternando0831-lang/Frostbar/releases/latest">Download</a>
+      <button type="button" class="nav-menu-btn" data-menu-toggle aria-label="Open menu" aria-expanded="false" aria-controls="mobile-drawer">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 17h16"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <nav id="mobile-drawer" class="mobile-drawer" data-mobile-drawer aria-label="Mobile navigation">
+    <a href="../">Overview</a>
+    <a href="../guide/">Install Guide</a>
+    <a href="./" aria-current="page">Changelog</a>
+    <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+  </nav>
+</header>
+<div class="scroll-edge-veil" aria-hidden="true"></div>
+
+<main id="main" class="docs-main">
+  <div class="container docs-layout">
+    <aside class="docs-toc" aria-label="Releases">
+      <p class="docs-toc-title">Releases</p>
+      <nav>
+        <a href="#v2-0-0">Version 2.0.0</a>
+        <a href="#v1-2-0">Version 1.2.0</a>
+      </nav>
+    </aside>
+
+    <article class="docs-article">
+      <h1>Changelog</h1>
+      <p class="docs-intro">Public release history for Frostbar on Windows 11, with direct links to GitHub Releases and verification hashes.</p>
+
+      <section class="docs-section" id="v2-0-0">
+        <h2>Version 2.0.0</h2>
+        <div class="release-meta">
+          <span>December 20, 2026</span>
+          <span>Commit <code>d53f6c9</code></span>
+          <a href="https://github.com/ternando0831-lang/Frostbar/releases/tag/v2.0.0">GitHub Release</a>
+        </div>
+        <p>Major update introducing Genie window animations, Spaces-style virtual desktop transitions, redesigned optical glass that stays visible in screenshots, bulk tray icon placement, and broad responsiveness improvements.</p>
+
+        <h3>Optical glass &amp; screenshots</h3>
+        <ul>
+          <li><strong>Redesigned optical shader:</strong> Cleaner light-catching refraction rims without dark or white edge artifacts, preserving smooth light and dark tone adaptation.</li>
+          <li><strong>DXGI Desktop Duplication (DDA) capture:</strong> Dock, menus, and glass panels now remain visible in screenshots, screen recordings, and screen sharing, with automatic WGC fallback where unavailable.</li>
+          <li><strong>Hybrid-GPU installer support:</strong> Setup automatically configures power-saving iGPU preference on hybrid-GPU laptops so DDA binds to the display-driving adapter.</li>
+        </ul>
+
+        <h3>Dock &amp; Genie</h3>
+        <ul>
+          <li><strong>Genie animation:</strong> Fluid curved minimize and restore animations pouring windows into and out of the Dock.</li>
+          <li><strong>Maximized window restore:</strong> Maximized windows minimized to the Dock now return cleanly to maximized size.</li>
+          <li><strong>Icon deduplication:</strong> Fixed duplicate Dock icons for Chrome profiles, direct <code>.exe</code> pins, and launcher apps.</li>
+        </ul>
+
+        <h3>Virtual desktops (Spaces)</h3>
+        <ul>
+          <li><strong>Spaces horizontal slide:</strong> Smooth two-screen horizontal slide transition (crossfade when Reduce Motion is enabled) keeping the menu bar, Island, and Dock floating on top.</li>
+          <li><strong>Cross-desktop launch &amp; focus fixes:</strong> Resolved virtual desktop jump-back and focus restoration regressions when activating windows across desktops.</li>
+        </ul>
+
+        <h3>Menu bar, trays &amp; performance</h3>
+        <ul>
+          <li><strong>Bulk tray placement:</strong> Added an "All Icons" row to assign all system tray icons (including newly added ones) to the menu bar, overflow, or hidden at once.</li>
+          <li><strong>Protected tray app names:</strong> Improved app naming for protected tray processes.</li>
+          <li><strong>Snappier shell &amp; cleaner fullscreen:</strong> Faster startup, quicker Control Center, Notification Center, and Settings opening, fixed Search opening flash, and fullscreen detection now ignores click-through overlays.</li>
+        </ul>
+
+        <div class="hash-block">
+          <p>Package: <code>Frostbar-2.0.0-d53f6c9-win-x64.zip</code> (81.9 MB)</p>
+          <p>SHA256: <code>2D5C00D2E768E18A0669B7575251C2B0DCBE9EE2892DC0272AA1FF97192C3271</code></p>
+        </div>
+      </section>
+
+      <section class="docs-section" id="v1-2-0">
+        <h2>Version 1.2.0</h2>
+        <div class="release-meta">
+          <span>November 13, 2026</span>
+          <a href="https://github.com/ternando0831-lang/Frostbar/releases/tag/v1.2.0">GitHub Release</a>
+        </div>
+        <p>First public open-source release of Frostbar for Windows 11 under the MIT license.</p>
+        <ul>
+          <li><strong>Menu bar &amp; Island:</strong> Global front-app menus with keyboard shortcuts, status controls, clock, input indicator, mic/camera privacy indicators, and live Island pill.</li>
+          <li><strong>Dock &amp; App Grid:</strong> Magnifying Dock with folder stacks, running dots, badges, and Trash alongside a full-screen multi-page App Grid with folders.</li>
+          <li><strong>Control Center, Notification Center &amp; Search:</strong> Translucent glass controls, app-grouped notifications, and Alt+Space Search supporting apps, files, Everything, calculations, unit conversions, actions, and clipboard history.</li>
+          <li><strong>Window Overview, Hot Corners &amp; Settings:</strong> Overview with virtual desktop strip, customizable hot corners, and a System Settings-style configuration window in English and Japanese.</li>
+        </ul>
+      </section>
+    </article>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-legal">
+      <p>Frostbar is an unofficial personal open-source project, not affiliated with or endorsed by Apple Inc. or Microsoft. macOS is a trademark of Apple Inc. Windows is a trademark of Microsoft.</p>
+      <p>Released under the MIT license. Built with C# and WPF in English and Japanese.</p>
+    </div>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="../">Overview</a>
+      <a href="../guide/">Guide</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar/releases/latest">Releases</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="../assets/glass-chrome.js" defer></script>
+<script src="../assets/liquid-glass-gl.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>

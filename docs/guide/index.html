@@ -1,0 +1,199 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<script>try{var s=localStorage.getItem('color-scheme');if(s==='light'||s==='dark')document.querySelector('meta[name="color-scheme"]').content=s;}catch(e){document.documentElement.dataset.storage='off';}</script>
+<title>Install Guide &amp; Safety | Frostbar 2.0</title>
+<meta name="description" content="System requirements, three-step installation, SmartScreen notes, emergency taskbar recovery, clean uninstallation, privacy details, and FAQ for Frostbar 2.0 on Windows 11.">
+<link rel="canonical" href="https://ternando0831-lang.github.io/Frostbar/guide/">
+<link rel="icon" href="../icon-32.png" sizes="32x32" type="image/png">
+<link rel="icon" href="../icon-256.png" sizes="256x256" type="image/png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
+<link rel="stylesheet" href="../assets/styles.css">
+</head>
+<body class="page-docs">
+<a class="skip-link" href="#main">Skip to content</a>
+
+<header class="site-header">
+  <div class="nav-bar">
+    <a class="brand" href="../">
+      <img class="brand-mark" src="../icon-32.png" width="24" height="24" alt="">
+      <span>Frostbar</span>
+    </a>
+
+    <nav class="nav-links" aria-label="Primary">
+      <a href="../">Overview</a>
+      <a href="./" aria-current="page">Guide</a>
+      <a href="../changelog/">Changelog</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+    </nav>
+
+    <div class="nav-actions">
+      <button type="button" class="theme-toggle" data-theme-toggle aria-label="Switch color theme">
+        <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
+        </svg>
+        <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"/>
+          <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/>
+        </svg>
+      </button>
+      <a class="btn-primary btn-compact" href="https://github.com/ternando0831-lang/Frostbar/releases/latest">Download</a>
+      <button type="button" class="nav-menu-btn" data-menu-toggle aria-label="Open menu" aria-expanded="false" aria-controls="mobile-drawer">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M4 7h16M4 17h16"/>
+        </svg>
+      </button>
+    </div>
+  </div>
+
+  <nav id="mobile-drawer" class="mobile-drawer" data-mobile-drawer aria-label="Mobile navigation">
+    <a href="../">Overview</a>
+    <a href="./" aria-current="page">Install Guide</a>
+    <a href="../changelog/">Changelog</a>
+    <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+  </nav>
+</header>
+<div class="scroll-edge-veil" aria-hidden="true"></div>
+
+<main id="main" class="docs-main">
+  <div class="container docs-layout">
+    <aside class="docs-toc" aria-label="On this page">
+      <p class="docs-toc-title">On this page</p>
+      <nav>
+        <a href="#requirements">Requirements</a>
+        <a href="#install">Install &amp; update</a>
+        <a href="#recovery">Taskbar recovery</a>
+        <a href="#uninstall">Uninstall</a>
+        <a href="#privacy">Privacy</a>
+        <a href="#building">Build from source</a>
+        <a href="#faq">FAQ</a>
+      </nav>
+    </aside>
+
+    <article class="docs-article">
+      <h1>Install Guide &amp; Safety</h1>
+      <p class="docs-intro">Everything you need to install Frostbar 2.0 safely on Windows 11, update existing settings, recover the taskbar if anything goes wrong, or remove it cleanly.</p>
+
+      <section class="docs-section" id="requirements">
+        <h2>Requirements</h2>
+        <dl class="spec-list">
+          <div class="spec-row">
+            <dt>Operating system</dt>
+            <dd>Windows 11 22H2 (build 22621) or later, 64-bit (x64).</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Optical glass lens</dt>
+            <dd>Edge refraction ("Bend what's behind at the edges") requires Windows 11 24H2 or later. On hybrid-GPU laptops, the installer sets power-saving iGPU preference so Desktop Duplication stays visible in screenshots.</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Runtime</dt>
+            <dd>Self-contained. The .NET 10 runtime is bundled inside the release zip, so no separate install is required.</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Testing note</dt>
+            <dd>Developed and tested by the author on a single PC running Windows 11 26H2 (build 26300).</dd>
+          </div>
+          <div class="spec-row">
+            <dt>Languages</dt>
+            <dd>English and Japanese UI built in.</dd>
+          </div>
+        </dl>
+      </section>
+
+      <section class="docs-section" id="install">
+        <h2>Install &amp; update</h2>
+        <ol>
+          <li>Download <code>Frostbar-2.0.0-d53f6c9-win-x64.zip</code> from <a href="https://github.com/ternando0831-lang/Frostbar/releases/latest">GitHub Releases</a>.</li>
+          <li>Right-click the downloaded zip file, open <strong>Properties</strong>, tick <strong>Unblock</strong>, and click <strong>OK</strong>. Skipping this causes Windows to warn each time an extracted file runs.</li>
+          <li>Extract the archive and double-click <code>setup.cmd</code>. Frostbar installs into <code>%LOCALAPPDATA%\Programs\Frostbar</code>, creates a Start menu shortcut, and opens a welcome dialog where you choose whether to hide the Windows taskbar.</li>
+        </ol>
+
+        <div class="callout">
+          <strong>About Windows SmartScreen:</strong> Frostbar is a free personal open-source project and is not signed with a commercial code-signing certificate. If SmartScreen shows "Windows protected your PC", choose <strong>More info</strong> and then <strong>Run anyway</strong>, or verify the release SHA256 on the <a href="../changelog/">Changelog</a> page and build from source below.
+        </div>
+
+        <h3>Updating from an earlier version</h3>
+        <p>Download the new release zip, unblock and extract it, and run <code>setup.cmd</code> again. All existing Dock pins, appearance choices, shortcuts, and menu bar settings are preserved.</p>
+      </section>
+
+      <section class="docs-section" id="recovery">
+        <h2>Emergency taskbar recovery</h2>
+        <p>Frostbar restores the Windows taskbar automatically when you quit. If Frostbar ever freezes or exits unexpectedly and the taskbar does not reappear, double-click the standalone recovery script:</p>
+        <pre><code>%LOCALAPPDATA%\Programs\Frostbar\restore-taskbar.cmd</code></pre>
+        <p>This script works without Frostbar running. If a frozen Frostbar process is still open, end it in Task Manager first and then run <code>restore-taskbar.cmd</code>.</p>
+      </section>
+
+      <section class="docs-section" id="uninstall">
+        <h2>Uninstall</h2>
+        <p>Double-click <code>uninstall.cmd</code> inside <code>%LOCALAPPDATA%\Programs\Frostbar</code>. It restores the Windows taskbar, removes the sign-in scheduled task, deletes the Start menu shortcut, removes the hybrid-GPU registry preference if added by Frostbar, and deletes the program folder.</p>
+        <p>To also remove saved configuration and caches in <code>%APPDATA%\Frostbar</code> and <code>%LOCALAPPDATA%\Frostbar</code>, run:</p>
+        <pre><code>%LOCALAPPDATA%\Programs\Frostbar\uninstall.cmd -RemoveSettings</code></pre>
+      </section>
+
+      <section class="docs-section" id="privacy">
+        <h2>Privacy</h2>
+        <p>Frostbar sends nothing over the network. There is no analytics, crash upload, account login, or background update check (choosing a web search in Search simply opens your default browser).</p>
+        <p>Windows notifications, clipboard history, recent files, and microphone or camera usage records are read strictly locally on your PC so they can be shown in the UI, and are never stored elsewhere or transmitted.</p>
+      </section>
+
+      <section class="docs-section" id="building">
+        <h2>Build from source</h2>
+        <p>Building requires the <a href="https://dotnet.microsoft.com/download">.NET 10 SDK</a> (10.0.401 or later) on Windows 11:</p>
+        <pre><code>git clone https://github.com/ternando0831-lang/Frostbar.git
+cd Frostbar
+dotnet build Frostbar.slnx
+dotnet test --project tests\Frostbar.Core.Tests\Frostbar.Core.Tests.csproj</code></pre>
+        <p>To test without touching your taskbar or personal profile, run a development build with an isolated profile:</p>
+        <pre><code>src\Frostbar.App\bin\Debug\net10.0-windows10.0.26100.0\Frostbar.exe --profile %TEMP%\frostbar-dev</code></pre>
+      </section>
+
+      <section class="docs-section" id="faq">
+        <h2>Frequently asked questions</h2>
+        <div class="faq-list">
+          <details>
+            <summary>Does Frostbar replace Windows Explorer?</summary>
+            <p>No. Frostbar runs cleanly on top of Explorer, so File Explorer, Windows shortcuts, Alt+Tab, virtual desktops, and existing apps keep working normally. You can quit Frostbar at any moment and return immediately to the standard Windows taskbar.</p>
+          </details>
+          <details>
+            <summary>Why is optical glass visible in screenshots in version 2.0?</summary>
+            <p>Earlier versions captured the background through Windows Graphics Capture with capture-exclusion flags that hid glass plates from screenshots and screen sharing. Version 2.0 switches to DXGI Desktop Duplication (DDA) so the Dock, menus, and panels remain crisp in screenshots, recordings, and calls (with automatic fallback when unavailable).</p>
+          </details>
+          <details>
+            <summary>Does it stay out of the way of fullscreen games and videos?</summary>
+            <p>Yes. The menu bar and Dock detect fullscreen apps automatically while ignoring click-through overlays, stepping aside until you move the pointer to the screen edge.</p>
+          </details>
+          <details>
+            <summary>Does Search support Everything?</summary>
+            <p>Yes. Search queries Windows Search out of the box, and automatically uses Voidtools Everything whenever Everything is running on your PC.</p>
+          </details>
+        </div>
+      </section>
+    </article>
+  </div>
+</main>
+
+<footer class="site-footer">
+  <div class="container footer-inner">
+    <div class="footer-legal">
+      <p>Frostbar is an unofficial personal open-source project, not affiliated with or endorsed by Apple Inc. or Microsoft. macOS is a trademark of Apple Inc. Windows is a trademark of Microsoft.</p>
+      <p>Released under the MIT license. Built with C# and WPF in English and Japanese.</p>
+    </div>
+    <nav class="footer-links" aria-label="Footer">
+      <a href="../">Overview</a>
+      <a href="../changelog/">Changelog</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar/releases/latest">Releases</a>
+      <a href="https://github.com/ternando0831-lang/Frostbar">GitHub</a>
+    </nav>
+  </div>
+</footer>
+
+<script src="../assets/glass-chrome.js" defer></script>
+<script src="../assets/liquid-glass-gl.js" defer></script>
+<script src="../assets/app.js" defer></script>
+</body>
+</html>
